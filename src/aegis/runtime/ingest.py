@@ -28,11 +28,13 @@ from aegis.fusion.admission import (
     CorrelationClaim,
     admit_batch,
 )
+from aegis.fusion.clock_mapping import BoundedClockMapping
 from aegis.fusion.contracts import (
     MeasurementTime,
     ReferenceFrame,
     SensorObservation,
 )
+from aegis.fusion.derived_evidence import derive_radar_evidence
 from aegis.fusion.geometry import (
     ExactCovariance,
     GeometryRequest,
@@ -94,6 +96,7 @@ class RadarIngest:
         *,
         frame_id: str = "enu:site",
         clock_domain: str = "aegis:run",
+        clock_mapping: BoundedClockMapping | None = None,
         max_age_seconds: float | None = 2.0,
         provenance: UncertaintyProvenance | None = None,
     ) -> None:
@@ -102,6 +105,18 @@ class RadarIngest:
         self.frame_id = frame_id
         self.clock_domain = clock_domain
         self.max_age_seconds = max_age_seconds
+
+        if (
+            clock_mapping is not None
+            and clock_mapping.target_clock_domain != clock_domain
+        ):
+            raise ValueError(
+                "clock_mapping must target the evaluation domain "
+                f"{clock_domain!r}, not "
+                f"{clock_mapping.target_clock_domain!r}"
+            )
+
+        self.clock_mapping = clock_mapping
 
         self.provenance = provenance or UncertaintyProvenance(
             model_id=f"{sensor_id}:declared",
@@ -162,18 +177,66 @@ class RadarIngest:
             self.provenance,
         )
 
-        evaluation = (
-            time_s if available_at_s is None else available_at_s
+        producer_domain = (
+            self.clock_mapping.source_clock_domain
+            if self.clock_mapping is not None
+            else self.clock_domain
         )
 
         observation = SensorObservation(
             observation_id=observation_id,
             sensor_id=self.sensor_id,
             measurement_time=MeasurementTime(
-                time_s, self.clock_domain
+                time_s, producer_domain
             ),
             reference_frame=self._sensor_frame,
             measurement=measurement,
+        )
+
+        derivation = None
+        acquisition: tuple[float, float] | None = None
+
+        if self.clock_mapping is None:
+            default_available = time_s
+            timestamp = time_s
+        else:
+            try:
+                derivation = derive_radar_evidence(
+                    observation,
+                    project_spatial=False,
+                    clock_mapping=self.clock_mapping,
+                )
+            except ValueError as error:
+                return IngestResult(
+                    "rejected",
+                    None,
+                    (
+                        Diagnostic(
+                            "CLOCK_MAPPING",
+                            "measurement_time",
+                            str(error),
+                        ),
+                    ),
+                )
+
+            mapped = derivation.mapped_time
+
+            # the acquisition interval, in the evaluation domain
+            acquisition = (
+                mapped.lower_seconds,
+                mapped.upper_seconds,
+            )
+            # evidence cannot be used before the end of the interval in
+            # which it was acquired
+            default_available = mapped.upper_seconds
+            timestamp = 0.5 * (
+                mapped.lower_seconds + mapped.upper_seconds
+            )
+
+        evaluation = (
+            default_available
+            if available_at_s is None
+            else available_at_s
         )
 
         request = AdmissionRequest(
@@ -189,6 +252,7 @@ class RadarIngest:
                 evaluation, self.clock_domain
             ),
             max_age_seconds=self.max_age_seconds,
+            derivation=derivation,
         )
 
         batch = admit_batch((request,), self.ledger)
@@ -213,7 +277,8 @@ class RadarIngest:
             projected_covariance=projected_covariance,
             label=label,
             confidence=confidence,
-            timestamp_utc=evaluation,
+            timestamp_utc=timestamp,
+            acquisition=acquisition,
         )
 
     # ------------------------------------------------------------------
@@ -230,6 +295,7 @@ class RadarIngest:
         label: str,
         confidence: float,
         timestamp_utc: float,
+        acquisition: tuple[float, float] | None,
     ) -> IngestResult:
         rigid = RigidTransform(
             self._sensor_frame,
@@ -303,6 +369,7 @@ class RadarIngest:
             metadata={
                 "frame": self.frame_id,
                 "clock_domain": self.clock_domain,
+                "acquisition_interval": acquisition,
                 "restrictions": result.restrictions,
                 "evidence": (
                     admitted.evidence_key.sensor_id,

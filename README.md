@@ -2232,6 +2232,15 @@ It refuses rather than improvises:
 | No declared Cartesian covariance | `deferred` — the tracker never falls back to a shared floor on the evidence path |
 | Older than `max_age_seconds` | `deferred` (`STALE_MEASUREMENT`) |
 | Same observation twice | `duplicate` — the ledger is held per sensor |
+| Foreign clock, no mapping | `deferred` (`CLOCK_MAPPING_REQUIRED`) |
+
+A sensor whose clock is not the run clock supplies a
+`BoundedClockMapping`. The detection then carries its **acquisition
+interval** rather than a single instant, and the evidence is not
+considered available until that interval closes — delivery earlier than
+that is deferred as `TEMPORAL_AMBIGUITY` instead of being assumed. A
+timestamp outside the mapping's validity window is rejected outright
+rather than extrapolated.
 
 The simulator keeps producing `Detection3D` directly; this path is for
 real drivers, where the difference between "I measured it" and "I guessed

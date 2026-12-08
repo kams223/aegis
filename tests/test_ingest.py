@@ -11,6 +11,7 @@ import pytest
 
 from aegis.core.types import Detection3D
 from aegis.fusion.association import measurement_covariance
+from aegis.fusion.clock_mapping import BoundedClockMapping
 from aegis.radar.contracts import RadarPolarDetectionMeasurement
 from aegis.runtime.ingest import IDENTITY_3, RadarIngest
 
@@ -31,6 +32,7 @@ def _ingest(**overrides):
     ingest = RadarIngest(
         "radar_01",
         "sim-1",
+        clock_mapping=overrides.pop("clock_mapping", None),
         max_age_seconds=overrides.pop("max_age_seconds", 2.0),
     )
 
@@ -221,3 +223,89 @@ def test_a_full_matrix_wins_over_per_axis_variances():
     )
 
     assert measurement_covariance(detection)[0][0] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# clock domains
+# ---------------------------------------------------------------------------
+
+
+def _mapping(offset=5.0, bound=0.0, valid=(0.0, 1000.0)):
+    return BoundedClockMapping(
+        "device:radar_01:boot",
+        "aegis:run",
+        scale=1.0,
+        offset_seconds=offset,
+        valid_from_source_seconds=valid[0],
+        valid_until_source_seconds=valid[1],
+        error_bound_seconds=bound,
+    )
+
+
+def test_clock_mapping_shifts_the_timestamp_into_the_evaluation_domain():
+    result = _ingest(clock_mapping=_mapping(), time_s=100.0)
+
+    assert result.ok is True
+
+    detection = result.detection
+
+    # producer said 100; the mapping puts that at 105 in the run clock
+    assert detection.timestamp_utc == pytest.approx(105.0)
+    assert detection.metadata["acquisition_interval"] == (
+        pytest.approx(105.0),
+        pytest.approx(105.0),
+    )
+
+
+def test_clock_error_bound_widens_the_acquisition_interval():
+    result = _ingest(
+        clock_mapping=_mapping(bound=0.5), time_s=100.0
+    )
+
+    assert result.ok is True
+
+    detection = result.detection
+    lower, upper = detection.metadata["acquisition_interval"]
+
+    assert lower == pytest.approx(104.5)
+    assert upper == pytest.approx(105.5)
+    assert detection.timestamp_utc == pytest.approx(105.0)
+
+
+def test_delivery_before_the_interval_closes_is_deferred():
+    result = _ingest(
+        clock_mapping=_mapping(bound=0.5),
+        time_s=100.0,
+        available_at_s=104.6,
+    )
+
+    assert result.status == "deferred"
+    assert result.detection is None
+
+    codes = {diagnostic.code for diagnostic in result.diagnostics}
+
+    assert "TEMPORAL_AMBIGUITY" in codes
+
+
+def test_timestamp_outside_the_mapping_is_rejected():
+    result = _ingest(
+        clock_mapping=_mapping(valid=(0.0, 150.0)),
+        time_s=200.0,
+    )
+
+    assert result.status == "rejected"
+    assert result.detection is None
+
+    codes = {diagnostic.code for diagnostic in result.diagnostics}
+
+    assert "CLOCK_MAPPING" in codes
+
+
+def test_mapping_must_target_the_evaluation_domain():
+    with pytest.raises(ValueError, match="evaluation domain"):
+        RadarIngest(
+            "radar_01",
+            "sim-1",
+            clock_domain="other:run",
+            clock_mapping=_mapping(),
+        )
