@@ -1,0 +1,1 @@
+# drone-mounted sensors package

@@ -1,0 +1,260 @@
+"""Tests for the operator console API.
+
+The console is the only part of Aegis whose control routes can change
+what the system does, so authentication is tested before behaviour.
+"""
+
+import os
+import time
+from contextlib import asynccontextmanager
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from aegis.api.console_routes import create_console_router
+from aegis.runtime.config import (
+    DEFAULT_RUNTIME_CONFIG_PATH,
+    SystemConfig,
+)
+from aegis.runtime.scenario import Scenario, SimTarget
+from aegis.runtime.service import AegisService
+
+TOKEN_ENV = "AEGIS_CONSOLE_TOKEN"
+TOKEN = "console-test-token"
+
+
+def _close_scenario(name: str) -> Scenario:
+    return Scenario(
+        name=name,
+        description="contact inside the zone",
+        duration_s=8.0,
+        targets=[
+            SimTarget(
+                name="contact-1",
+                label="drone",
+                position=(150.0, 100.0, 70.0),
+                velocity=(-6.0, -4.0, 0.0),
+            )
+        ],
+    )
+
+
+def _auth() -> dict[str, str]:
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture
+def service(tmp_path) -> AegisService:
+    config = SystemConfig.from_file(DEFAULT_RUNTIME_CONFIG_PATH)
+
+    return AegisService(
+        config=config,
+        database_path=tmp_path / "sessions.sqlite3",
+        config_path=str(DEFAULT_RUNTIME_CONFIG_PATH),
+        scenario_factory=_close_scenario,
+    )
+
+
+@pytest.fixture
+def client(service):
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        await service.shutdown()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(create_console_router(lambda: service))
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture(autouse=True)
+def token_environment():
+    previous = os.environ.get(TOKEN_ENV)
+    os.environ[TOKEN_ENV] = TOKEN
+
+    try:
+        yield
+
+    finally:
+        if previous is None:
+            os.environ.pop(TOKEN_ENV, None)
+        else:
+            os.environ[TOKEN_ENV] = previous
+
+
+# ---------------------------------------------------------------------------
+# authentication
+# ---------------------------------------------------------------------------
+
+
+def test_console_is_disabled_without_a_token(
+    client, monkeypatch
+):
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+
+    response = client.get("/console/api/snapshot")
+
+    assert response.status_code == 503
+
+
+def test_snapshot_requires_a_token(client):
+    response = client.get("/console/api/snapshot")
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_wrong_token_is_rejected(client):
+    response = client.get(
+        "/console/api/snapshot",
+        headers={"Authorization": "Bearer wrong"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_control_routes_require_a_token(client):
+    response = client.post("/console/api/emergency-stop")
+
+    assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# state
+# ---------------------------------------------------------------------------
+
+
+def test_idle_snapshot(client):
+    response = client.get(
+        "/console/api/snapshot", headers=_auth()
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["state"] == "idle"
+    assert body["tracks"] == []
+    assert body["engagements"] == []
+
+
+def test_commands_need_a_session(client):
+    response = client.post(
+        "/console/api/emergency-stop", headers=_auth()
+    )
+
+    assert response.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# a session
+# ---------------------------------------------------------------------------
+
+
+def test_session_lifecycle_through_the_api(client, service):
+    response = client.post(
+        "/console/api/session/start",
+        headers=_auth(),
+        json={
+            "scenario": "intruder",
+            "mode": "advisory",
+            "duration_s": 1.5,
+        },
+    )
+
+    assert response.status_code == 200
+
+    session = response.json()
+    session_id = session["session_id"]
+
+    assert session["status"] == "running"
+    assert service.state == "running"
+
+    # a second session is refused while one is running
+    second = client.post(
+        "/console/api/session/start",
+        headers=_auth(),
+        json={"scenario": "intruder", "duration_s": 1.5},
+    )
+
+    assert second.status_code == 409
+
+    deadline = time.monotonic() + 20.0
+
+    while time.monotonic() < deadline and service.state == "running":
+        time.sleep(0.05)
+
+    assert service.state == "completed"
+
+    listed = client.get(
+        "/console/api/sessions", headers=_auth()
+    ).json()
+
+    assert any(
+        item["session_id"] == session_id
+        for item in listed["sessions"]
+    )
+
+    detail = client.get(
+        f"/console/api/sessions/{session_id}", headers=_auth()
+    ).json()
+
+    assert detail["status"] == "completed"
+
+    engagements = client.get(
+        f"/console/api/sessions/{session_id}/engagements",
+        headers=_auth(),
+    )
+
+    assert engagements.status_code == 200
+    assert engagements.json()["engagements"] == []
+
+    events = client.get(
+        f"/console/api/sessions/{session_id}/events",
+        headers=_auth(),
+    )
+
+    assert events.status_code == 200
+    assert isinstance(events.json()["events"], list)
+
+
+def test_unknown_session_returns_404(client):
+    response = client.get(
+        "/console/api/sessions/S-nope", headers=_auth()
+    )
+
+    assert response.status_code == 404
+
+
+def test_unknown_engagement_returns_404(client, service):
+    client.post(
+        "/console/api/session/start",
+        headers=_auth(),
+        json={
+            "scenario": "intruder",
+            "mode": "supervised",
+            "duration_s": 3.0,
+        },
+    )
+
+    response = client.post(
+        "/console/api/engagements/ENG-9999/approve",
+        headers=_auth(),
+    )
+
+    assert response.status_code == 404
+
+
+def test_console_page_redirect():
+    from aegis.api.server import app as server_app
+
+    with TestClient(server_app) as server_client:
+        response = server_client.get(
+            "/console", follow_redirects=False
+        )
+
+    assert response.status_code in {302, 307}
+    assert response.headers["location"] == "/dashboard/console.html"

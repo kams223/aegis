@@ -1,0 +1,612 @@
+"""MAVLink drone adapter for real vehicles.
+
+Implements :class:`DroneInterface` over MAVLink, which covers PX4 and
+ArduPilot and most vendor autopilots that speak the protocol. This is how
+Aegis flies something other than a simulation: it commands the vehicle to
+a station, not into a target.
+
+The transport sits behind :class:`MavlinkLink`, so the adapter is testable
+without pymavlink. Production uses :class:`PyMavlinkLink`, which imports
+pymavlink lazily; tests inject a recording fake.
+
+**Boundary.** ``engage_target`` raises ``NotImplementedError``. Aegis
+authorizes a commit and hands off; it does not actuate an effector. That
+is a deliberate product boundary, not an unfinished method.
+
+Frames: Aegis works in ENU metres (x east, y north, z up). MAVLink local
+frames are NED (x north, y east, z down). Every conversion is explicit.
+
+Offboard: PX4 only honours local position setpoints in offboard mode, and
+only while they stream at 2 Hz or harder. The adapter requests the mode
+once, on the first setpoint, and callers are expected to keep commanding
+— which the fleet controllers do every cycle.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+from aegis.core.types import (
+    Capability,
+    CountermeasureType,
+    DroneRole,
+    DroneState,
+    DroneTelemetry,
+    SensorInfo,
+)
+from aegis.fleet.drone_interface import DroneInterface
+
+logger = logging.getLogger(__name__)
+
+
+# MAV_CMD identifiers, kept local so importing this module does not
+# require pymavlink.
+MAV_CMD_NAV_LAND = 21
+MAV_CMD_NAV_TAKEOFF = 22
+MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
+MAV_CMD_DO_CHANGE_SPEED = 178
+MAV_CMD_COMPONENT_ARM_DISARM = 400
+MAV_CMD_DO_SET_MODE = 176
+
+MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
+
+# PX4 custom main mode. ArduPilot has its own numbering; a vendor adapter
+# can override this, and the SITL rig is what validates the choice.
+PX4_CUSTOM_MAIN_MODE_OFFBOARD = 6
+
+DEFAULT_CONNECTION = "udp:127.0.0.1:14540"
+
+
+# ---------------------------------------------------------------------------
+# frames
+# ---------------------------------------------------------------------------
+
+
+def enu_to_ned(
+    x: float, y: float, z: float
+) -> tuple[float, float, float]:
+    """Convert Aegis ENU metres to MAVLink NED metres."""
+
+    return (y, x, -z)
+
+
+def ned_to_enu(
+    north: float, east: float, down: float
+) -> tuple[float, float, float]:
+    """Convert MAVLink NED metres to Aegis ENU metres."""
+
+    return (east, north, -down)
+
+
+# ---------------------------------------------------------------------------
+# link abstraction
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MavlinkTelemetry:
+    """Decoded vehicle state, still in NED."""
+
+    north_m: float = 0.0
+    east_m: float = 0.0
+    down_m: float = 0.0
+    vn_mps: float = 0.0
+    ve_mps: float = 0.0
+    vd_mps: float = 0.0
+    heading_deg: float = 0.0
+    battery_pct: float = 100.0
+    gps_fix: int = 0
+    armed: bool = False
+    heartbeat_age_s: float = 999.0
+
+
+class MavlinkLink(Protocol):
+    """What the adapter needs from a transport."""
+
+    def command_long(
+        self, command: int, params: Sequence[float]
+    ) -> None: ...
+
+    def position_target_ned(
+        self,
+        north_m: float,
+        east_m: float,
+        down_m: float,
+        vn_mps: float,
+        ve_mps: float,
+        vd_mps: float,
+        yaw_deg: float | None,
+    ) -> None: ...
+
+    def telemetry(self) -> MavlinkTelemetry: ...
+
+    def close(self) -> None: ...
+
+
+class PyMavlinkLink:
+    """MAVLink transport backed by pymavlink.
+
+    pymavlink is imported lazily so that importing this module — and
+    therefore the whole test suite — does not need it installed.
+    """
+
+    def __init__(
+        self,
+        connection: str = DEFAULT_CONNECTION,
+        source_system: int = 1,
+        target_system: int = 1,
+        target_component: int = 1,
+    ) -> None:
+        from pymavlink import mavutil
+
+        self._mavutil = mavutil
+        self._mav = mavutil.mavlink_connection(
+            connection, source_system=source_system
+        )
+        self.target_system = target_system
+        self.target_component = target_component
+        self._telemetry = MavlinkTelemetry()
+        self._last_heartbeat: float | None = None
+
+    # -- inbound ------------------------------------------------------
+
+    def telemetry(self) -> MavlinkTelemetry:
+        self._drain()
+
+        if self._last_heartbeat is None:
+            self._telemetry.heartbeat_age_s = 999.0
+        else:
+            self._telemetry.heartbeat_age_s = (
+                time.monotonic() - self._last_heartbeat
+            )
+
+        return self._telemetry
+
+    def _drain(self) -> None:
+        while True:
+            message = self._mav.recv_match(blocking=False)
+
+            if message is None:
+                return
+
+            self._handle(message)
+
+    def _handle(self, message: object) -> None:
+        kind = message.get_type()
+
+        if kind == "HEARTBEAT":
+            self._last_heartbeat = time.monotonic()
+            self._telemetry.armed = bool(
+                message.base_mode
+                & self._mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+            )
+
+        elif kind == "LOCAL_POSITION_NED":
+            self._telemetry.north_m = float(message.x)
+            self._telemetry.east_m = float(message.y)
+            self._telemetry.down_m = float(message.z)
+            self._telemetry.vn_mps = float(message.vx)
+            self._telemetry.ve_mps = float(message.vy)
+            self._telemetry.vd_mps = float(message.vz)
+
+        elif kind == "ATTITUDE":
+            self._telemetry.heading_deg = math.degrees(
+                float(message.yaw)
+            ) % 360.0
+
+        elif kind == "GPS_RAW_INT":
+            self._telemetry.gps_fix = int(message.fix_type)
+
+        elif kind == "SYS_STATUS":
+            remaining = message.battery_remaining
+
+            if remaining is not None and remaining >= 0:
+                self._telemetry.battery_pct = float(remaining)
+
+    # -- outbound -----------------------------------------------------
+
+    def command_long(
+        self, command: int, params: Sequence[float]
+    ) -> None:
+        values = list(params)[:7]
+
+        while len(values) < 7:
+            values.append(0.0)
+
+        self._mav.mav.command_long_send(
+            self.target_system,
+            self.target_component,
+            command,
+            0,
+            *values,
+        )
+
+    def position_target_ned(
+        self,
+        north_m: float,
+        east_m: float,
+        down_m: float,
+        vn_mps: float,
+        ve_mps: float,
+        vd_mps: float,
+        yaw_deg: float | None,
+    ) -> None:
+        # type_mask: use position (and yaw when given); ignore everything else
+        if yaw_deg is None:
+            type_mask = 0b111111111000
+            yaw_rad = 0.0
+        else:
+            type_mask = 0b101111111000
+            yaw_rad = math.radians(yaw_deg)
+
+        self._mav.mav.set_position_target_local_ned_send(
+            0,
+            self.target_system,
+            self.target_component,
+            self._mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+            type_mask,
+            north_m,
+            east_m,
+            down_m,
+            vn_mps,
+            ve_mps,
+            vd_mps,
+            0.0,
+            0.0,
+            0.0,
+            yaw_rad,
+            0.0,
+        )
+
+    def close(self) -> None:
+        try:
+            self._mav.close()
+
+        except Exception:  # noqa: BLE001 - closing must not raise
+            pass
+
+
+# ---------------------------------------------------------------------------
+# vehicle adapter
+# ---------------------------------------------------------------------------
+
+
+class MAVLinkDrone(DroneInterface):
+    """A vehicle Aegis flies over MAVLink."""
+
+    def __init__(
+        self,
+        drone_id: str,
+        asset_id: str,
+        role: DroneRole,
+        capabilities: Capability = Capability.NONE,
+        connection: str = DEFAULT_CONNECTION,
+        source_system: int = 1,
+        target_system: int = 1,
+        target_component: int = 1,
+        heartbeat_timeout_s: float = 3.0,
+        link: MavlinkLink | None = None,
+        link_factory: Callable[[], MavlinkLink] | None = None,
+    ) -> None:
+        super().__init__(
+            drone_id=drone_id,
+            asset_id=asset_id,
+            role=role,
+            capabilities=capabilities,
+        )
+
+        self._connection = connection
+        self._source_system = source_system
+        self._target_system = target_system
+        self._target_component = target_component
+        self._heartbeat_timeout_s = heartbeat_timeout_s
+
+        self._link = link
+        self._link_factory = link_factory
+
+        self._connected = False
+        self._state = DroneState.IDLE
+        self._target_id: str | None = None
+        self._offboard = False
+
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
+
+    async def connect(self) -> None:
+        if self._link is None:
+            factory = self._link_factory
+
+            if factory is None:
+                factory = lambda: PyMavlinkLink(  # noqa: E731
+                    self._connection,
+                    source_system=self._source_system,
+                    target_system=self._target_system,
+                    target_component=self._target_component,
+                )
+
+            self._link = factory()
+
+        telemetry = self._link.telemetry()
+
+        if telemetry.heartbeat_age_s > self._heartbeat_timeout_s:
+            raise ConnectionError(
+                f"{self._drone_id}: no MAVLink heartbeat on "
+                f"{self._connection}"
+            )
+
+        self._connected = True
+        self._state = DroneState.IDLE
+
+        logger.info(
+            "%s connected over MAVLink (%s)",
+            self._drone_id,
+            self._connection,
+        )
+
+    async def disconnect(self) -> None:
+        if self._link is not None:
+            self._link.close()
+            self._link = None
+
+        self._connected = False
+        self._state = DroneState.DISARMED
+
+    # ------------------------------------------------------------------
+    # telemetry
+    # ------------------------------------------------------------------
+
+    async def get_telemetry(self) -> DroneTelemetry:
+        link = self._require_link()
+        state = link.telemetry()
+
+        if state.heartbeat_age_s > self._heartbeat_timeout_s:
+            raise ConnectionError(
+                f"{self._drone_id}: heartbeat lost "
+                f"({state.heartbeat_age_s:.1f} s)"
+            )
+
+        x, y, z = ned_to_enu(
+            state.north_m, state.east_m, state.down_m
+        )
+        vx, vy, vz = ned_to_enu(
+            state.vn_mps, state.ve_mps, state.vd_mps
+        )
+
+        return DroneTelemetry(
+            drone_id=self._drone_id,
+            timestamp_utc=time.time(),
+            x=x,
+            y=y,
+            z=z,
+            vx=vx,
+            vy=vy,
+            vz=vz,
+            heading=state.heading_deg,
+            state=self._state,
+            battery_pct=state.battery_pct,
+            gps_fix=state.gps_fix,
+            is_armed=state.armed,
+            is_airborne=state.armed and z > 1.0,
+        )
+
+    async def get_onboard_sensors(self) -> list[SensorInfo]:
+        sensors: list[SensorInfo] = []
+
+        if self.has_capability(Capability.EO_CAMERA) or (
+            self.has_capability(Capability.IR_CAMERA)
+        ):
+            sensors.append(
+                SensorInfo(
+                    sensor_id=f"{self._drone_id}_gimbal",
+                    sensor_type="camera",
+                    mount=self._drone_id,
+                    position=(0.0, 0.0, 0.0),
+                    update_rate_hz=30.0,
+                )
+            )
+
+        if self.has_capability(Capability.RF_DETECTOR):
+            sensors.append(
+                SensorInfo(
+                    sensor_id=f"{self._drone_id}_rf",
+                    sensor_type="rf",
+                    mount=self._drone_id,
+                    position=(0.0, 0.0, 0.0),
+                    update_rate_hz=5.0,
+                )
+            )
+
+        return sensors
+
+    # ------------------------------------------------------------------
+    # basic commands
+    # ------------------------------------------------------------------
+
+    async def arm(self) -> None:
+        self._require_link().command_long(
+            MAV_CMD_COMPONENT_ARM_DISARM, (1.0, 0, 0, 0, 0, 0, 0)
+        )
+        self._state = DroneState.ARMING
+
+    async def disarm(self) -> None:
+        self._require_link().command_long(
+            MAV_CMD_COMPONENT_ARM_DISARM, (0.0, 0, 0, 0, 0, 0, 0)
+        )
+        self._state = DroneState.DISARMED
+
+    async def takeoff(self, altitude_m: float) -> None:
+        self._require_link().command_long(
+            MAV_CMD_NAV_TAKEOFF,
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, altitude_m),
+        )
+        self._state = DroneState.TAKEOFF
+
+    async def land(self) -> None:
+        self._require_link().command_long(
+            MAV_CMD_NAV_LAND, (0.0,) * 7
+        )
+        self._state = DroneState.LANDING
+
+    async def return_to_home(self) -> None:
+        self._require_link().command_long(
+            MAV_CMD_NAV_RETURN_TO_LAUNCH, (0.0,) * 7
+        )
+        self._state = DroneState.RETURNING
+
+    async def goto(
+        self, x: float, y: float, z: float, speed: float
+    ) -> None:
+        link = self._require_link()
+        north, east, down = enu_to_ned(x, y, z)
+
+        if speed > 0:
+            link.command_long(
+                MAV_CMD_DO_CHANGE_SPEED,
+                (1.0, speed, -1.0, 0.0, 0.0, 0.0, 0.0),
+            )
+
+        self._ensure_offboard()
+        link.position_target_ned(
+            north, east, down, 0.0, 0.0, 0.0, None
+        )
+        self._state = DroneState.PATROL
+
+    async def loiter(
+        self, x: float, y: float, z: float, radius: float
+    ) -> None:
+        """Hold a station.
+
+        A true orbit is not portable across autopilots, so this commands
+        the point and lets the vehicle's own loiter behaviour hold it.
+        """
+
+        north, east, down = enu_to_ned(x, y, z)
+
+        self._ensure_offboard()
+        self._require_link().position_target_ned(
+            north, east, down, 0.0, 0.0, 0.0, None
+        )
+        self._state = DroneState.PATROL
+
+    # ------------------------------------------------------------------
+    # tactical commands
+    # ------------------------------------------------------------------
+
+    async def track_target(self, target_id: str) -> None:
+        """Record the pursuit target.
+
+        The intercept geometry is computed by the fleet controller, which
+        issues ``goto`` calls; this adapter does not fly its own pursuit.
+        """
+
+        self._target_id = target_id
+        self._state = DroneState.TRACKING
+
+    async def engage_target(
+        self,
+        target_id: str,
+        countermeasure: CountermeasureType,
+    ) -> None:
+        raise NotImplementedError(
+            "MAVLinkDrone does not actuate a countermeasure. Aegis "
+            "authorizes a commit and hands off to an external effector "
+            "component; see the scope boundary in README.md."
+        )
+
+    async def abort(self) -> None:
+        """Stop where you are: command the current position as a hold."""
+
+        telemetry = self._require_link().telemetry()
+
+        self._ensure_offboard()
+        self._require_link().position_target_ned(
+            telemetry.north_m,
+            telemetry.east_m,
+            telemetry.down_m,
+            0.0,
+            0.0,
+            0.0,
+            None,
+        )
+
+        self._target_id = None
+        self._state = DroneState.IDLE
+
+    async def set_formation(
+        self,
+        formation: str,
+        position_index: int,
+        leader_id: str | None = None,
+    ) -> None:
+        """No standard MAVLink message for formation slots.
+
+        Formation geometry is computed by the swarm coordinator, which
+        issues per-vehicle `goto` calls instead.
+        """
+
+        logger.debug(
+            "%s: set_formation(%s, %d) is handled by the coordinator",
+            self._drone_id,
+            formation,
+            position_index,
+        )
+
+    # ------------------------------------------------------------------
+    # status
+    # ------------------------------------------------------------------
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    @property
+    def current_state(self) -> DroneState:
+        return self._state
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+
+    def _ensure_offboard(self) -> None:
+        """Switch the autopilot into offboard mode, once.
+
+        PX4 ignores local position setpoints outside offboard mode, and
+        drops out of it if setpoints stop arriving for roughly half a
+        second. Callers that need the vehicle to hold a course must keep
+        calling ``goto`` at 2 Hz or better — the fleet controllers already
+        do, because tasking runs every cycle.
+        """
+
+        if self._offboard:
+            return
+
+        self._require_link().command_long(
+            MAV_CMD_DO_SET_MODE,
+            (
+                float(MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+                float(PX4_CUSTOM_MAIN_MODE_OFFBOARD),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+        )
+
+        self._offboard = True
+
+        logger.info("%s: offboard mode requested", self._drone_id)
+
+    def _require_link(self) -> MavlinkLink:
+        if self._link is None or not self._connected:
+            raise ConnectionError(
+                f"{self._drone_id}: not connected"
+            )
+
+        return self._link

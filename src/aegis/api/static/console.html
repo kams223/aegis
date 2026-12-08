@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aegis Operator Console</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --ok: #3fb950; --warn: #d29922; --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px;
+    padding: 12px 20px; border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  header h1 { font-size: 15px; margin: 0; letter-spacing: .08em; }
+  header nav { margin-left: auto; display: flex; gap: 14px; }
+  header a { color: var(--muted); text-decoration: none; font-size: 12px; }
+  header a:hover { color: var(--accent); }
+  main { padding: 18px 20px; display: grid; gap: 16px; }
+  section {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 6px; padding: 14px 16px;
+  }
+  section h2 {
+    margin: 0 0 10px; font-size: 11px; letter-spacing: .12em;
+    color: var(--muted); text-transform: uppercase; font-weight: 600;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  input, select, button {
+    font: inherit; font-size: 13px; padding: 6px 8px;
+    background: #0d1117; color: var(--text);
+    border: 1px solid var(--line); border-radius: 4px;
+  }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button.danger { background: #b62324; border-color: #b62324; }
+  button.small { padding: 3px 8px; font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; }
+  tbody tr:hover { background: #1c2129; }
+  .stats { display: flex; flex-wrap: wrap; gap: 22px; font-size: 12px; }
+  .stats div span { color: var(--muted); }
+  .pill { padding: 1px 7px; border-radius: 10px; font-size: 11px; border: 1px solid var(--line); }
+  .pill.running { color: var(--ok); border-color: var(--ok); }
+  .pill.idle { color: var(--muted); }
+  .pill.failed { color: var(--bad); border-color: var(--bad); }
+  .iff-hostile { color: var(--bad); }
+  .iff-friendly_aegis, .iff-friendly_registered { color: var(--ok); }
+  .iff-unknown { color: var(--warn); }
+  #message { min-height: 18px; font-size: 12px; color: var(--bad); }
+  .empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
+  #log { max-height: 180px; overflow: auto; font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>AEGIS &middot; OPERATOR CONSOLE</h1>
+  <nav>
+    <a href="/dashboard/">world model</a>
+    <a href="/dashboard/compare.html">comparison</a>
+    <a href="/docs">api</a>
+  </nav>
+</header>
+
+<main>
+  <section>
+    <h2>access</h2>
+    <div class="row">
+      <label style="flex:1">
+        bearer token
+        <input id="token" type="password" autocomplete="off" placeholder="value of AEGIS_CONSOLE_TOKEN">
+      </label>
+      <button id="save-token">save</button>
+      <button id="clear-token">clear</button>
+    </div>
+    <div id="message"></div>
+  </section>
+
+  <section>
+    <h2>session</h2>
+    <div class="row">
+      <label>scenario
+        <select id="scenario">
+          <option value="intruder">intruder</option>
+          <option value="friendly">friendly</option>
+          <option value="mixed">mixed</option>
+          <option value="swarm">swarm</option>
+          <option value="evasive">evasive</option>
+        </select>
+      </label>
+      <label>mode
+        <select id="mode">
+          <option value="supervised" selected>supervised</option>
+          <option value="advisory">advisory</option>
+          <option value="autonomous">autonomous</option>
+        </select>
+      </label>
+      <label>designation
+        <select id="designate">
+          <option value="none" selected>none</option>
+          <option value="zone">zone</option>
+        </select>
+      </label>
+      <label>operator
+        <select id="operator">
+          <option value="none" selected>none</option>
+          <option value="approve">approve</option>
+          <option value="deny">deny</option>
+        </select>
+      </label>
+      <label>duration (s)
+        <input id="duration" type="number" value="60" min="1" step="1" style="width:90px">
+      </label>
+      <button id="start" class="primary">start session</button>
+      <button id="stop" class="danger">emergency stop</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>state</h2>
+    <div class="stats">
+      <div><span>state</span> <strong id="state" class="pill idle">idle</strong></div>
+      <div><span>session</span> <strong id="session">—</strong></div>
+      <div><span>elapsed</span> <strong id="elapsed">0.0 s</strong></div>
+      <div><span>cycles</span> <strong id="cycles">0</strong></div>
+      <div><span>tracks</span> <strong id="track-count">0</strong></div>
+      <div><span>pending</span> <strong id="pending">0</strong></div>
+      <div><span>health</span> <strong id="health">—</strong></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>tracks</h2>
+    <table>
+      <thead>
+        <tr><th>track</th><th>iff</th><th>threat</th><th>pos (x, y, z)</th>
+            <th>obs</th><th>sensors</th><th>engagement</th></tr>
+      </thead>
+      <tbody id="tracks"><tr><td colspan="7" class="empty">no active tracks</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>engagements</h2>
+    <table>
+      <thead>
+        <tr><th>id</th><th>track</th><th>countermeasure</th>
+            <th>state</th><th>result</th><th></th></tr>
+      </thead>
+      <tbody id="engagements"><tr><td colspan="6" class="empty">none</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>fleet</h2>
+    <table>
+      <thead>
+        <tr><th>drone</th><th>role</th><th>state</th><th>pos</th><th>battery</th></tr>
+      </thead>
+      <tbody id="fleet"><tr><td colspan="5" class="empty">none</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>event log</h2>
+    <div id="log" class="empty">no events</div>
+  </section>
+</main>
+
+<script src="console.js"></script>
+</body>
+</html>

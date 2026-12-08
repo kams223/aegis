@@ -46,8 +46,19 @@ jobs:
           sys.exit(bool(bad))
           PY
 
+      - name: Check that every module compiles
+        run: |
+          python -B -m compileall -q src tests
+
       - name: Run test suite
         env:
           PYTHONPATH: ${{ github.workspace }}/src
         run: |
           python -B -m pytest -v
+
+      - name: Smoke-test the simulator entry point
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: |
+          python -B -m aegis.runtime --scenario friendly --duration 2 --log-level ERROR
+          python -B -m aegis.runtime --scenario intruder --duration 2 --log-level ERROR
