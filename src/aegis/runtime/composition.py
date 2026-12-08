@@ -1,0 +1,393 @@
+"""Build a runnable Aegis system from a validated configuration.
+
+This module is the single composition root. It maps configuration
+entries to concrete adapters and wires the data plane — sensors, fusion,
+identification, threat assessment, fleet, controllers — so that adding a
+vehicle or a sensor is a configuration change rather than a code change.
+
+Policy wiring (rules of engagement, engagement callback) is deliberately
+left to the caller: the simulator overrides the human-approval setting
+from its autonomy mode, and a deployed service will do the same.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from aegis.core.pinhole import PinholeIntrinsics
+from aegis.core.types import Capability, DroneRole, IffStatus
+from aegis.engagement.countermeasures import CountermeasureSelector
+from aegis.engagement.manager import EngagementManager
+from aegis.engagement.roe import ROEConfig
+from aegis.fleet.adapters.aegis_native import AegisNativeDrone
+from aegis.fleet.adapters.mavlink import MAVLinkDrone
+from aegis.fleet.authority import AuthorityGuard, AuthorityRegistry
+from aegis.fleet.drone_interface import DroneInterface
+from aegis.fleet.fleet_manager import FleetManager
+from aegis.fleet.interceptor_controller import InterceptorController
+from aegis.fleet.sentinel_controller import SentinelController
+from aegis.fleet.task_assigner import TaskAssigner
+from aegis.fusion.engine import FusionEngine
+from aegis.fusion.track_manager import TrackManager
+from aegis.fusion.transforms import SensorExtrinsics
+from aegis.iff.classifier import IffClassifier
+from aegis.iff.registry import FriendlyRegistry
+from aegis.runtime.config import DroneConfig, SensorConfig, SystemConfig
+from aegis.sensors.base import SensorAdapter
+from aegis.sensors.ground.acoustic import SimulatedAcousticArray
+from aegis.sensors.ground.camera import SimulatedGroundCamera
+from aegis.sensors.ground.radar import SimulatedGroundRadar
+from aegis.sensors.ground.rf_monitor import SimulatedGroundRFMonitor
+from aegis.sensors.replay import ReplayAdapter
+from aegis.threat.airspace import AirspaceMonitor
+from aegis.threat.scorer import ThreatScorer
+
+
+ROLE_TO_DRONE_ROLE = {
+    "sentinel": DroneRole.SENTINEL,
+    "interceptor": DroneRole.INTERCEPTOR,
+    "third_party": DroneRole.THIRD_PARTY,
+}
+
+
+@dataclass
+class SystemComponents:
+    """The wired data plane of one Aegis system."""
+
+    config: SystemConfig
+
+    registry: FriendlyRegistry
+    iff: IffClassifier
+    track_manager: TrackManager
+    fusion: FusionEngine
+    airspace: AirspaceMonitor
+    scorer: ThreatScorer
+
+    fleet: FleetManager
+    authority: AuthorityRegistry
+    drones: dict[str, DroneInterface] = field(default_factory=dict)
+    drone_configs: dict[str, DroneConfig] = field(
+        default_factory=dict
+    )
+
+    sensors: list[SensorAdapter] = field(default_factory=list)
+    sensor_configs: dict[str, SensorConfig] = field(
+        default_factory=dict
+    )
+
+    sentinel_controller: SentinelController | None = None
+    interceptor_controller: InterceptorController | None = None
+
+    engagements: EngagementManager | None = None
+    assigner: TaskAssigner | None = None
+    selector: CountermeasureSelector | None = None
+
+    @property
+    def roe(self) -> ROEConfig:
+        return self.config.engagement
+
+    def drones_by_role(
+        self, role: DroneRole
+    ) -> list[DroneInterface]:
+        return [
+            drone
+            for drone in self.drones.values()
+            if drone.role is role
+        ]
+
+
+def build_extrinsics(spec: SensorConfig) -> SensorExtrinsics:
+    """Build sensor geometry from configuration."""
+
+    if spec.look_at is not None:
+        return SensorExtrinsics.from_look_at(
+            position=spec.position,
+            target=spec.look_at,
+        )
+
+    yaw, pitch, roll = spec.orientation or (0.0, 0.0, 0.0)
+
+    return SensorExtrinsics(
+        position=spec.position,
+        yaw_deg=yaw,
+        pitch_deg=pitch,
+        roll_deg=roll,
+    )
+
+
+def build_sensor(
+    spec: SensorConfig,
+    extrinsics: SensorExtrinsics,
+) -> SensorAdapter:
+    """Instantiate the adapter named by a sensor entry."""
+
+    params = spec.params
+
+    if spec.adapter == "simulated_radar":
+        return SimulatedGroundRadar(
+            sensor_id=spec.sensor_id,
+            extrinsics=extrinsics,
+            max_range_m=float(params.get("max_range_m", 5000.0)),
+            range_noise_m=float(params.get("range_noise_m", 5.0)),
+            angle_noise_deg=float(
+                params.get("angle_noise_deg", 0.5)
+            ),
+            update_rate_hz=spec.update_rate_hz,
+            detection_probability=float(
+                params.get("detection_probability", 0.95)
+            ),
+        )
+
+    if spec.adapter == "simulated_camera":
+        if spec.intrinsics is None:
+            raise ValueError(
+                f"sensor {spec.sensor_id!r}: the camera adapter "
+                "requires intrinsics [fx, fy, cx, cy]"
+            )
+
+        fx, fy, cx, cy = spec.intrinsics
+
+        return SimulatedGroundCamera(
+            sensor_id=spec.sensor_id,
+            extrinsics=extrinsics,
+            intrinsics=PinholeIntrinsics(
+                fx=fx, fy=fy, cx=cx, cy=cy
+            ),
+            image_width=int(params.get("image_width", 1920)),
+            image_height=int(params.get("image_height", 1080)),
+            pixel_noise=float(params.get("pixel_noise", 3.0)),
+            update_rate_hz=spec.update_rate_hz,
+        )
+
+    if spec.adapter == "simulated_acoustic":
+        return SimulatedAcousticArray(
+            sensor_id=spec.sensor_id,
+            extrinsics=extrinsics,
+            bearing_noise_deg=float(
+                params.get("bearing_noise_deg", 5.0)
+            ),
+            range_noise_pct=float(
+                params.get("range_noise_pct", 0.3)
+            ),
+            max_range_m=float(params.get("max_range_m", 500.0)),
+            update_rate_hz=spec.update_rate_hz,
+        )
+
+    if spec.adapter == "simulated_rf":
+        return SimulatedGroundRFMonitor(
+            sensor_id=spec.sensor_id,
+            extrinsics=extrinsics,
+            bearing_noise_deg=float(
+                params.get("bearing_noise_deg", 2.0)
+            ),
+            update_rate_hz=spec.update_rate_hz,
+        )
+
+    if spec.adapter == "replay":
+        recording = params.get("path")
+
+        if not recording:
+            raise ValueError(
+                f"sensor {spec.sensor_id!r}: the replay adapter "
+                "requires params.path"
+            )
+
+        return ReplayAdapter(
+            sensor_id=spec.sensor_id,
+            recording_path=Path(recording),
+            sensor_type=spec.sensor_type,
+            mount=spec.mount,
+            speed=float(params.get("speed", 1.0)),
+            loop=bool(params.get("loop", False)),
+        )
+
+    raise ValueError(
+        f"sensor {spec.sensor_id!r}: unsupported adapter "
+        f"{spec.adapter!r}"
+    )
+
+
+def build_drone(
+    spec: DroneConfig,
+    registry: FriendlyRegistry,
+) -> DroneInterface:
+    """Instantiate the adapter named by a fleet entry."""
+
+    role = ROLE_TO_DRONE_ROLE[spec.role]
+
+    capabilities = Capability.NONE
+
+    for name in spec.capabilities:
+        capabilities |= Capability[name]
+
+    if spec.adapter == "mavlink":
+        drone = MAVLinkDrone(
+            drone_id=spec.drone_id,
+            asset_id=spec.asset_id,
+            role=role,
+            capabilities=capabilities,
+            connection=str(
+                spec.params.get(
+                    "connection", "udp:127.0.0.1:14540"
+                )
+            ),
+            source_system=int(
+                spec.params.get("source_system", 1)
+            ),
+            target_system=int(
+                spec.params.get("target_system", 1)
+            ),
+            target_component=int(
+                spec.params.get("target_component", 1)
+            ),
+            heartbeat_timeout_s=float(
+                spec.params.get("heartbeat_timeout_s", 3.0)
+            ),
+        )
+
+        registry.register(
+            drone_id=spec.drone_id,
+            asset_id=spec.asset_id,
+            role=role,
+            iff_status=IffStatus(spec.iff_status),
+            shared_secret=spec.iff_secret,
+        )
+
+        return drone
+
+    if spec.adapter != "aegis_native":
+        raise ValueError(
+            f"drone {spec.drone_id!r}: unsupported adapter "
+            f"{spec.adapter!r}"
+        )
+
+    drone = AegisNativeDrone(
+        drone_id=spec.drone_id,
+        asset_id=spec.asset_id,
+        role=role,
+        capabilities=capabilities,
+        home_x=spec.home_position[0],
+        home_y=spec.home_position[1],
+        home_z=spec.home_position[2],
+    )
+
+    registry.register(
+        drone_id=spec.drone_id,
+        asset_id=spec.asset_id,
+        role=role,
+        iff_status=IffStatus(spec.iff_status),
+        shared_secret=spec.iff_secret,
+    )
+
+    return drone
+
+
+def build_system(config: SystemConfig) -> SystemComponents:
+    """Wire the complete data plane from configuration."""
+
+    config.validate()
+
+    registry = FriendlyRegistry()
+    iff = IffClassifier(registry)
+
+    period = 1.0 / config.fusion_rate_hz
+
+    track_manager = TrackManager(
+        confirmation_count=config.fusion.confirmation_count,
+        coast_cycles=config.fusion.coast_cycles,
+        deletion_cycles=config.fusion.deletion_cycles,
+        dt=period,
+        process_noise=config.fusion.process_noise,
+        measurement_noise_m=config.fusion.measurement_noise_m,
+    )
+
+    fusion = FusionEngine(
+        track_manager=track_manager,
+        iff_classifier=iff,
+        dt=period,
+        gate_threshold=config.fusion.gate_threshold,
+    )
+
+    airspace = AirspaceMonitor()
+
+    for zone in config.geofences:
+        airspace.add_zone(zone)
+
+    scorer = ThreatScorer(airspace_monitor=airspace)
+
+    sensors: list[SensorAdapter] = []
+    sensor_configs: dict[str, SensorConfig] = {}
+
+    for sensor_spec in config.sensors:
+        extrinsics = build_extrinsics(sensor_spec)
+        sensors.append(build_sensor(sensor_spec, extrinsics))
+        sensor_configs[sensor_spec.sensor_id] = sensor_spec
+
+    fleet = FleetManager()
+    authority = AuthorityRegistry()
+    drones: dict[str, DroneInterface] = {}
+    drone_configs: dict[str, DroneConfig] = {}
+
+    for drone_spec in config.drones:
+        drone = build_drone(drone_spec, registry)
+
+        # every vehicle starts SAFE and is wrapped so that no adapter can
+        # be commanded without an explicit grant
+        authority.register(
+            drone_spec.drone_id, reason="configuration"
+        )
+        guarded = AuthorityGuard(drone, authority)
+
+        fleet.register(guarded)
+        drones[drone_spec.drone_id] = guarded
+        drone_configs[drone_spec.drone_id] = drone_spec
+
+    sentinel_controller = SentinelController(fleet)
+
+    for drone_spec in config.drones:
+        if drone_spec.role != "sentinel":
+            continue
+
+        sector = drone_spec.params.get("patrol_sector")
+
+        if sector is None:
+            continue
+
+        sentinel_controller.define_patrol_sector(
+            drone_spec.drone_id,
+            float(sector[0]),
+            float(sector[1]),
+            float(sector[2]),
+        )
+
+    interceptor_controller = InterceptorController(
+        fleet,
+        engagement_speed_mps=(
+            config.controllers.interceptor_speed_mps
+        ),
+        engagement_range_m=(
+            config.controllers.engagement_range_m
+        ),
+    )
+
+    return SystemComponents(
+        config=config,
+        registry=registry,
+        iff=iff,
+        track_manager=track_manager,
+        fusion=fusion,
+        airspace=airspace,
+        scorer=scorer,
+        fleet=fleet,
+        authority=authority,
+        drones=drones,
+        drone_configs=drone_configs,
+        sensors=sensors,
+        sensor_configs=sensor_configs,
+        sentinel_controller=sentinel_controller,
+        interceptor_controller=interceptor_controller,
+        engagements=EngagementManager(fleet),
+        assigner=TaskAssigner(fleet, authority),
+        selector=CountermeasureSelector(),
+    )

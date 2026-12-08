@@ -1,0 +1,6 @@
+{"timestamp_utc": 1700000000.0, "x": 100.0, "y": 50.0, "z": 60.0, "label": "drone", "confidence": 0.81, "covariance_m2": [4.0, 4.0, 4.0]}
+{"timestamp_utc": 1700000000.1, "x": 102.0, "y": 50.5, "z": 60.0, "label": "drone", "confidence": 0.83, "covariance_m2": [4.0, 4.0, 4.0]}
+{"timestamp_utc": 1700000000.2, "x": 104.0, "y": 51.0, "z": 60.0, "label": "drone", "confidence": 0.84, "covariance_m2": [4.0, 4.0, 4.0]}
+{"timestamp_utc": 1700000000.3, "x": 106.0, "y": 51.5, "z": 60.0, "label": "drone", "confidence": 0.86, "covariance_m2": [4.0, 4.0, 4.0]}
+{"timestamp_utc": 1700000000.4, "x": 108.0, "y": 52.0, "z": 60.0, "label": "drone", "confidence": 0.87, "covariance_m2": [4.0, 4.0, 4.0]}
+{"timestamp_utc": 1700000000.5, "x": 110.0, "y": 52.5, "z": 60.0, "label": "drone", "confidence": 0.88, "covariance_m2": [4.0, 4.0, 4.0]}
