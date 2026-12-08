@@ -24,7 +24,30 @@ ASSOCIATION_MEASUREMENT_SIGMA_M = 20.0
 def measurement_covariance(
     detection: Detection3D,
 ) -> np.ndarray:
-    """Return the 3x3 measurement covariance for one detection."""
+    """Return the 3x3 measurement covariance for one detection.
+
+    A full matrix wins over per-axis variances, which win over the shared
+    floor. Anything declared is used as given: a sensor that under-reports
+    its error gets a tighter gate, which is the failure mode we want to be
+    visible rather than silently absorbed.
+    """
+
+    if detection.covariance_3x3 is not None:
+        matrix = np.asarray(
+            detection.covariance_3x3, dtype=np.float64
+        )
+
+        if matrix.shape != (3, 3):
+            raise ValueError(
+                "covariance_3x3 must be a 3x3 matrix"
+            )
+
+        if not np.all(np.isfinite(matrix)):
+            raise ValueError(
+                "covariance_3x3 must be finite"
+            )
+
+        return matrix
 
     if detection.covariance_m2 is not None:
         variance = np.asarray(

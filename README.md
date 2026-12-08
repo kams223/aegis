@@ -2216,6 +2216,27 @@ level and its reason appear in every run report, and a level change is
 logged. The rule this enforces is that a thinner picture must never
 produce more aggressive behaviour.
 
+**Where evidence enters the tracker.** `runtime/ingest.py` is the single
+crossing between the strict evidence contracts and the fast tracking path.
+A radar detection goes through `admit_batch` — which demands an explicit
+basis, a validated covariance, and a known delivery time — then through
+`transform_measurement`, which projects it into the ENU frame and
+propagates the declared covariance exactly. What comes out is one
+`Detection3D` carrying a full 3×3 covariance.
+
+It refuses rather than improvises:
+
+| Condition | Result |
+|---|---|
+| No elevation angle | `deferred` (`MISSING_ELEVATION`) — no point is invented |
+| No declared Cartesian covariance | `deferred` — the tracker never falls back to a shared floor on the evidence path |
+| Older than `max_age_seconds` | `deferred` (`STALE_MEASUREMENT`) |
+| Same observation twice | `duplicate` — the ledger is held per sensor |
+
+The simulator keeps producing `Detection3D` directly; this path is for
+real drivers, where the difference between "I measured it" and "I guessed
+it" has to survive the whole chain.
+
 ## Sentinel drones
 
 Sentinels are the eyes of the fleet. They do not engage.
@@ -2605,6 +2626,7 @@ Example pipeline configuration:
 | Command authority | **Implemented** | Vehicles start `SAFE`; movement commands are refused until Aegis is granted control, and safety commands are never gated |
 | Failsafe supervision | **Implemented** | Heartbeat, GPS, battery, and containment checks; escalation to LAND; authority dropped and engagements aborted before the safety command |
 | Degradation policy | **Implemented** | Sensor health maps to `FULL`/`REDUCED`/`MINIMAL`/`BLIND`; consulted before designation, engagement, and tasking |
+| Evidence ingest bridge | **Implemented, not yet wired to a driver** | Radar polar → `admit_batch` → `transform_measurement` → `Detection3D`; refuses rather than fabricating geometry or accuracy |
 | MAVLink vehicle adapter | **Implemented, untested on hardware** | PX4/ArduPilot commands and telemetry with explicit ENU↔NED conversion; `engage_target` raises by design |
 | Sentinel controller | **Implemented** | Standoff investigate; confirmation deferred to IFF |
 | Interceptor controller | **Simulated** | Engagement speed and range are configurable; the outcome is still set by the controller |
