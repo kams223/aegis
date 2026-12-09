@@ -122,6 +122,14 @@ class Detection3D:
     # this, fusion has to assume one noise figure for the whole mesh.
     covariance_m2: tuple[float, float, float] | None = None
 
+    # full 3x3 position covariance, when a validated transformation has
+    # produced correlated errors. Takes precedence over covariance_m2.
+    covariance_3x3: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ] | None = None
+
 
 @dataclass(slots=True, frozen=True)
 class Velocity3D:

@@ -6,6 +6,25 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- Evidence ingest bridge (`runtime/ingest.py`): radar polar detections
+  now cross from the strict SF-1 admission and geometry contracts into
+  the operational tracker. `RadarIngest` builds the observation and
+  admission request, holds the duplicate ledger, projects through
+  `transform_measurement`, and converts the result into a
+  `Detection3D` carrying a full 3×3 propagated covariance.
+- `Detection3D.covariance_3x3` for correlated measurement error; a full
+  matrix takes precedence over per-axis `covariance_m2`, which still
+  takes precedence over the shared noise floor.
+- Clock-domain mapping in the ingest bridge: `RadarIngest` accepts a
+  `BoundedClockMapping`, maps producer time into the evaluation clock
+  through `derive_radar_evidence`, and carries the acquisition interval
+  on the detection. Evidence is not usable until the interval closes;
+  delivery before that is deferred as `TEMPORAL_AMBIGUITY`, and a
+  timestamp outside the mapping's validity is rejected rather than
+  extrapolated.
+- `tests/test_ingest.py`: 15 tests over projection, rotation, covariance
+  propagation, clock mapping, and the refusal paths (missing elevation,
+  stale, duplicate, temporal ambiguity, undeclared covariance).
 - Degradation policy (`runtime/degradation.py`): sensor health maps to
   `FULL`, `REDUCED`, `MINIMAL`, or `BLIND`, and the level is consulted
   before hostile designation, new engagements, and fleet tasking. A lost
