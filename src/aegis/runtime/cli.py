@@ -22,6 +22,7 @@ from aegis.runtime.config import (
     SystemConfig,
 )
 from aegis.runtime.preflight import run_preflight
+from aegis.runtime.recorder import SessionRecorder
 from aegis.runtime.scenario import (
     SCENARIO_NAMES,
     Scenario,
@@ -123,6 +124,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="write the run report as JSON to this path",
+    )
+
+    parser.add_argument(
+        "--record",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "record detections and decisions as NDJSON, replayable "
+            "with the replay sensor adapter"
+        ),
     )
 
     parser.add_argument(
@@ -261,6 +273,11 @@ def main(argv: list[str] | None = None) -> int:
         print_preflight(report, arguments.config)
         return 0 if report.ready else 1
 
+    recorder = None
+
+    if arguments.record is not None:
+        recorder = SessionRecorder(arguments.record)
+
     try:
         scenario = get_scenario(arguments.scenario)
         runner = SimulationRunner(
@@ -269,11 +286,22 @@ def main(argv: list[str] | None = None) -> int:
             operator=arguments.operator,
             designate=arguments.designate,
             config=config,
+            recorder=recorder,
         )
 
     except (FileNotFoundError, ValueError) as error:
         print(f"CONFIGURATION ERROR: {error}", file=sys.stderr)
         return 1
+
+    if recorder is not None:
+        recorder.record_event(
+            "session_start",
+            scenario=arguments.scenario,
+            mode=arguments.mode,
+            operator=arguments.operator,
+            designate=arguments.designate,
+            config=str(arguments.config),
+        )
 
     print_header(
         scenario,
@@ -289,12 +317,28 @@ def main(argv: list[str] | None = None) -> int:
 
     except KeyboardInterrupt:
         logger.warning("interrupted by operator")
+
+        if recorder is not None:
+            recorder.record_event("session_end", reason="interrupted")
+            recorder.close()
+
         return 130
 
     print_report(report, arguments.operator)
 
     if arguments.json_out is not None:
         write_report(report, arguments.json_out)
+
+    if recorder is not None:
+        recorder.record_event(
+            "session_end",
+            reason="completed",
+            detections=recorder.counts.detections,
+            events=recorder.counts.events,
+            dropped=recorder.counts.dropped,
+        )
+        recorder.close()
+        print(f"  session recorded to {recorder.path}")
 
     return 0
 

@@ -2237,6 +2237,20 @@ script rather than rely on someone reading output.
 no containment volume, which is correct for a simulator configuration and
 wrong for a field one.
 
+**Recording a session.** `--record` writes every detection and every
+decision as NDJSON, in the same shape the replay adapter reads:
+
+```bash
+python -m aegis.runtime --scenario intruder --record session.ndjson
+```
+
+Detections keep their full 3×3 covariance, so a recording can be fed back
+through the ingest path with no conversion step. Decision events —
+designations, failsafe actions, session boundaries — interleave with them
+and the replay loader skips them. Lines are flushed as they are written,
+so losing the aircraft does not cost the evidence leading up to it, and a
+recording failure disables recording without interrupting the flight.
+
 **Where evidence enters the tracker.** `runtime/ingest.py` is the single
 crossing between the strict evidence contracts and the fast tracking path.
 A radar detection goes through `admit_batch` — which demands an explicit
@@ -2658,6 +2672,7 @@ Example pipeline configuration:
 | Degradation policy | **Implemented** | Sensor health maps to `FULL`/`REDUCED`/`MINIMAL`/`BLIND`; consulted before designation, engagement, and tasking |
 | Evidence ingest bridge | **Implemented, not yet wired to a driver** | Radar polar → `admit_batch` → `transform_measurement` → `Detection3D`; refuses rather than fabricating geometry or accuracy |
 | Deployment preflight | **Implemented** | `--preflight` refuses a configuration with no containment volume, no sensors, or loosened engagement governance |
+| Session capture | **Implemented** | `--record` writes detections and decisions as NDJSON that the replay adapter reads back |
 | MAVLink vehicle adapter | **Implemented, untested on hardware** | PX4/ArduPilot commands and telemetry with explicit ENU↔NED conversion; `engage_target` raises by design |
 | Sentinel controller | **Implemented** | Standoff investigate; confirmation deferred to IFF |
 | Interceptor controller | **Simulated** | Engagement speed and range are configurable; the outcome is still set by the controller |

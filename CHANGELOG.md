@@ -6,6 +6,19 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- Session capture (`runtime/recorder.py`): `--record PATH` writes every
+  detection in the replay adapter's own shape, with full 3×3 covariance,
+  interleaved with decision events (designation, failsafe, session
+  boundaries). Lines are flushed as written, and a recording failure
+  disables recording instead of interrupting the flight.
+- The replay loader skips non-detection lines and reads
+  `covariance_3x3`, so a recorded session replays through the same path
+  a hardware driver would use.
+- `configs/site.example.json` and `configs/README.md`: a field
+  configuration template that passes preflight, with the differences
+  between the simulator, SITL, and site configurations spelled out.
+- `tests/test_recorder.py`: 7 tests, including an end-to-end capture of
+  a real simulation run replayed back through the adapter.
 - Deployment preflight (`runtime/preflight.py`): blocking checks for
   sensors, available recordings, vehicles, the containment volume, and
   engagement governance; advisory checks for simulated vehicles,

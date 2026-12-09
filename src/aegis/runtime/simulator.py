@@ -34,6 +34,7 @@ from aegis.runtime.config import (
     load_default_config,
 )
 from aegis.runtime.degradation import DegradationPolicy
+from aegis.runtime.recorder import SessionRecorder
 from aegis.runtime.evaluation import (
     MetricsCollector,
     SimulationMetrics,
@@ -211,6 +212,7 @@ class SimulationRunner:
         operator: str = "none",
         designate: str = "none",
         config: SystemConfig | None = None,
+        recorder: SessionRecorder | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(
@@ -234,6 +236,7 @@ class SimulationRunner:
         self.mode = mode
         self.operator = operator
         self.designate = designate
+        self.recorder = recorder
 
         self._designated: set[str] = set()
         self._threat_levels: dict[str, str] = {}
@@ -440,6 +443,11 @@ class SimulationRunner:
         """Attach simulated beacons, then run the fusion cycle."""
 
         self._attach_beacons(detections)
+
+        if self.recorder is not None:
+            for detection in detections:
+                self.recorder.record_detection(detection, now_utc)
+
         self.components.fusion.process_cycle(
             detections, now_utc
         )
@@ -503,6 +511,13 @@ class SimulationRunner:
         track.iff_status = IffStatus.HOSTILE
         self._designated.add(track.track_id)
 
+        if self.recorder is not None:
+            self.recorder.record_event(
+                "designation",
+                track_id=track.track_id,
+                threat=float(assessment.threat_score),
+            )
+
         logger.warning(
             "SIMULATED OPERATOR DESIGNATION: track %s declared hostile "
             "(non-cooperative contact inside protected airspace, "
@@ -559,6 +574,13 @@ class SimulationRunner:
                 authority,
                 self.components.engagements,
             )
+
+            if self.recorder is not None:
+                self.recorder.record_event(
+                    "failsafe",
+                    now_utc,
+                    decision=decision.to_dict(),
+                )
 
     async def _execute_fleet_tasks(self) -> None:
         """Dispatch every configured vehicle to its role's controller."""

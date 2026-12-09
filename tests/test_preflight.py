@@ -71,6 +71,17 @@ def test_simulated_vehicles_are_an_advisory_not_a_blocker():
     assert "interceptor_01" in advisory.detail
 
 
+def test_the_site_example_configuration_is_ready_to_fly():
+    config = SystemConfig.from_file(
+        Path("configs/site.example.json")
+    )
+
+    report = run_preflight(config)
+
+    assert report.ready is True
+    assert report.blocking_failures == ()
+
+
 # ---------------------------------------------------------------------------
 # governance
 # ---------------------------------------------------------------------------
