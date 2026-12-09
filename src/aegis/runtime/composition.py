@@ -39,6 +39,12 @@ from aegis.sensors.ground.acoustic import SimulatedAcousticArray
 from aegis.sensors.ground.camera import SimulatedGroundCamera
 from aegis.sensors.ground.radar import SimulatedGroundRadar
 from aegis.sensors.ground.rf_monitor import SimulatedGroundRFMonitor
+from aegis.sensors.radar_feed import (
+    DEFAULT_PROJECTED_COVARIANCE,
+    DEFAULT_SENSOR_VARIANCE,
+    IDENTITY_3,
+    RadarFeedAdapter,
+)
 from aegis.sensors.replay import ReplayAdapter
 from aegis.threat.airspace import AirspaceMonitor
 from aegis.threat.scorer import ThreatScorer
@@ -200,6 +206,60 @@ def build_sensor(
             mount=spec.mount,
             speed=float(params.get("speed", 1.0)),
             loop=bool(params.get("loop", False)),
+        )
+
+    if spec.adapter == "radar_feed":
+        feed = params.get("path")
+
+        if not feed:
+            raise ValueError(
+                f"sensor {spec.sensor_id!r}: the radar_feed adapter "
+                "requires params.path"
+            )
+
+        rotation = params.get("rotation")
+        projected = params.get("projected_covariance")
+
+        return RadarFeedAdapter(
+            sensor_id=spec.sensor_id,
+            feed_path=Path(feed),
+            sensor_type=spec.sensor_type,
+            mount=spec.mount,
+            rotation=(
+                IDENTITY_3
+                if rotation is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in rotation
+                )
+            ),
+            translation_m=tuple(
+                float(value)
+                for value in params.get(
+                    "translation_m", (0.0, 0.0, 0.0)
+                )
+            ),
+            sensor_variance=tuple(
+                float(value)
+                for value in params.get(
+                    "sensor_variance", DEFAULT_SENSOR_VARIANCE
+                )
+            ),
+            projected_covariance=(
+                DEFAULT_PROJECTED_COVARIANCE
+                if projected is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in projected
+                )
+            ),
+            frame_id=str(params.get("frame_id", "enu:site")),
+            clock_domain=str(
+                params.get("clock_domain", "aegis:run")
+            ),
+            speed=float(params.get("speed", 1.0)),
+            loop=bool(params.get("loop", False)),
+            max_age_seconds=params.get("max_age_seconds", 2.0),
         )
 
     raise ValueError(

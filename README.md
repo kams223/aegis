@@ -2052,6 +2052,7 @@ Every sensor implements one contract (`SensorAdapter`): `open()`, `poll() → li
 | Drone RF sniffer | Close-in RF characterization during investigation | `sensors/drone_mounted/rf_sniffer.py` |
 | Gimbal camera | High-resolution bearing and identification at standoff | `sensors/drone_mounted/gimbal_camera.py` |
 | Recorded replay | Any of the above, replayed from an NDJSON recording | `sensors/replay.py` |
+| Raw radar feed | Polar measurements replayed through admission and geometry | `sensors/radar_feed.py` |
 
 Sensor placement, mounting, and rate are described by `SensorExtrinsics` (position + yaw/pitch/roll) so that ground and airborne sensors share one geometry model. A drone-mounted sensor's extrinsics update from telemetry as the drone flies.
 
@@ -2280,6 +2281,13 @@ rather than extrapolated.
 The simulator keeps producing `Detection3D` directly; this path is for
 real drivers, where the difference between "I measured it" and "I guessed
 it" has to survive the whole chain.
+
+`sensors/radar_feed.py` drives it today from a recording of polar
+measurements, and is the template a hardware driver should copy: read the
+protocol, build a `RadarPolarDetectionMeasurement`, and let admission and
+geometry do the rest. Measurements that cannot be admitted are counted by
+outcome (`transformed`, `deferred`, `rejected`) rather than silently
+dropped.
 
 ## Sentinel drones
 
@@ -2670,7 +2678,7 @@ Example pipeline configuration:
 | Command authority | **Implemented** | Vehicles start `SAFE`; movement commands are refused until Aegis is granted control, and safety commands are never gated |
 | Failsafe supervision | **Implemented** | Heartbeat, GPS, battery, and containment checks; escalation to LAND; authority dropped and engagements aborted before the safety command |
 | Degradation policy | **Implemented** | Sensor health maps to `FULL`/`REDUCED`/`MINIMAL`/`BLIND`; consulted before designation, engagement, and tasking |
-| Evidence ingest bridge | **Implemented, not yet wired to a driver** | Radar polar → `admit_batch` → `transform_measurement` → `Detection3D`; refuses rather than fabricating geometry or accuracy |
+| Evidence ingest bridge | **Implemented; driven by `radar_feed`** | Radar polar → `admit_batch` → `transform_measurement` → `Detection3D`; refuses rather than fabricating geometry or accuracy |
 | Deployment preflight | **Implemented** | `--preflight` refuses a configuration with no containment volume, no sensors, or loosened engagement governance |
 | Session capture | **Implemented** | `--record` writes detections and decisions as NDJSON that the replay adapter reads back |
 | MAVLink vehicle adapter | **Implemented, untested on hardware** | PX4/ArduPilot commands and telemetry with explicit ENU↔NED conversion; `engage_target` raises by design |

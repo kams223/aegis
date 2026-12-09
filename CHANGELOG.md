@@ -6,6 +6,12 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- Raw radar feed adapter (`sensors/radar_feed.py`): reads an NDJSON feed
+  of polar measurements and pushes each through `RadarIngest`, so
+  admission, the declared covariance, and the rigid transform run on
+  data rather than in a test. It is the missing producer for the strict
+  path and the template a hardware radar driver should copy. Outcomes
+  are counted per status instead of being silently dropped.
 - Session capture (`runtime/recorder.py`): `--record PATH` writes every
   detection in the replay adapter's own shape, with full 3×3 covariance,
   interleaved with decision events (designation, failsafe, session
