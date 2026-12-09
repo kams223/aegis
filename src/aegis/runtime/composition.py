@@ -46,6 +46,11 @@ from aegis.sensors.radar_feed import (
     RadarFeedAdapter,
 )
 from aegis.sensors.replay import ReplayAdapter
+from aegis.sensors.udp_radar import (
+    DEFAULT_PROJECTED_COVARIANCE as UDP_PROJECTED_COVARIANCE,
+    DEFAULT_SENSOR_VARIANCE as UDP_SENSOR_VARIANCE,
+    UdpRadarAdapter,
+)
 from aegis.threat.airspace import AirspaceMonitor
 from aegis.threat.scorer import ThreatScorer
 
@@ -259,6 +264,51 @@ def build_sensor(
             ),
             speed=float(params.get("speed", 1.0)),
             loop=bool(params.get("loop", False)),
+            max_age_seconds=params.get("max_age_seconds", 2.0),
+        )
+
+    if spec.adapter == "udp_radar":
+        rotation = params.get("rotation")
+        projected = params.get("projected_covariance")
+
+        return UdpRadarAdapter(
+            sensor_id=spec.sensor_id,
+            host=str(params.get("host", "127.0.0.1")),
+            port=int(params.get("port", 14600)),
+            sensor_type=spec.sensor_type,
+            mount=spec.mount,
+            rotation=(
+                IDENTITY_3
+                if rotation is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in rotation
+                )
+            ),
+            translation_m=tuple(
+                float(value)
+                for value in params.get(
+                    "translation_m", (0.0, 0.0, 0.0)
+                )
+            ),
+            sensor_variance=tuple(
+                float(value)
+                for value in params.get(
+                    "sensor_variance", UDP_SENSOR_VARIANCE
+                )
+            ),
+            projected_covariance=(
+                UDP_PROJECTED_COVARIANCE
+                if projected is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in projected
+                )
+            ),
+            frame_id=str(params.get("frame_id", "enu:site")),
+            clock_domain=str(
+                params.get("clock_domain", "aegis:run")
+            ),
             max_age_seconds=params.get("max_age_seconds", 2.0),
         )
 

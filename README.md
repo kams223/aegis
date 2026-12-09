@@ -2543,6 +2543,26 @@ never depends on a simulator. See [tools/sitl/README.md](tools/sitl/README.md)
 for prerequisites and the list of things the first real run must confirm —
 **this path has never been executed**, so treat it as scaffolding.
 
+**Gazebo demo — the whole job, watchable**
+
+```bash
+INSTANCES=4 tools/sitl/run_sitl.sh                 # world + 4 vehicles
+python tools/demo/fly_hostiles.py --vehicles udpin:0.0.0.0:14542 udpin:0.0.0.0:14543
+python tools/demo/radar_bridge.py --hostiles udpin:0.0.0.0:14542 udpin:0.0.0.0:14543
+python -m aegis.runtime --config configs/demo.json --scenario live \
+    --operator approve --designate zone --record demo.ndjson
+```
+
+Two intruders approach, a ground radar sees them, Aegis tracks and
+identifies them, declares them hostile inside the protected volume, and
+flies the interceptor out. `tools/demo/README.md` has the full runbook,
+the port map, and what each stage should print.
+
+There is no radar in Gazebo, so `radar_bridge.py` reads the intruders'
+true positions over MAVLink and emits polar measurements to the
+`udp_radar` sensor — the same interface a real radar would use. That is
+the honest seam: flight and decisions are real, the sensor is a bridge.
+
 **API and dashboards**
 
 ```bash
@@ -2710,6 +2730,7 @@ Example pipeline configuration:
 | Deployment preflight | **Implemented** | `--preflight` refuses a configuration with no containment volume, no sensors, or loosened engagement governance |
 | Session capture | **Implemented** | `--record` writes detections and decisions as NDJSON that the replay adapter reads back |
 | Camera contribution | **Partial** | A bearing confirms a track and tightens cross-range error once a range exists; no position is estimated from a single ray |
+| Live Gazebo demo | **Implemented, unproven end to end** | `udp_radar` sensor, radar bridge, intruder flight script, and `configs/demo.json`; the orchestration has not been run |
 | MAVLink vehicle adapter | **Implemented, untested on hardware** | PX4/ArduPilot commands and telemetry with explicit ENU↔NED conversion; `engage_target` raises by design |
 | Sentinel controller | **Implemented** | Standoff investigate; confirmation deferred to IFF |
 | Interceptor controller | **Simulated** | Engagement speed and range are configurable; the outcome is still set by the controller |

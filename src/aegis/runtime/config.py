@@ -36,6 +36,7 @@ SENSOR_ADAPTERS = (
     "simulated_rf",
     "replay",
     "radar_feed",
+    "udp_radar",
 )
 
 DRONE_ADAPTERS = ("aegis_native", "mavlink")

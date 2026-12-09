@@ -6,6 +6,16 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- Live radar sensor (`sensors/udp_radar.py`): binds a UDP socket and
+  admits every polar measurement that arrives, so a demo or a real radar
+  can stream instead of replaying a file. Non-blocking drain per poll;
+  malformed records are counted, not fatal.
+- Gazebo demo harness (`tools/demo/`): a radar bridge that turns PX4
+  vehicle positions into polar measurements, a script that flies two
+  intruders toward the site, `configs/demo.json`, and a runbook mapping
+  four PX4 instances to two Aegis vehicles and two intruders.
+- `live` scenario: no scripted targets, for running against a real or
+  simulated world where the sensor adapters supply the picture.
 - `runtime/feed.py` and `tools/make_feed.py`: generate a noisy polar
   radar feed from a scenario's ground truth, so the strict ingest path
   can be exercised in a live simulation instead of only in unit tests.
