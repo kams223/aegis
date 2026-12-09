@@ -6,6 +6,15 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- `runtime/feed.py` and `tools/make_feed.py`: generate a noisy polar
+  radar feed from a scenario's ground truth, so the strict ingest path
+  can be exercised in a live simulation instead of only in unit tests.
+- `tests/test_simulation_ingest.py`: an end-to-end run where a raw feed
+  drives admission, geometry, fusion, designation, and engagement, with
+  the capture replayed afterwards. It also documents a real operational
+  trap: with one sensor, the default degradation thresholds keep the
+  system in `REDUCED` and block designation until the configuration says
+  how many sensors that site actually has.
 - Camera contributions (`runtime/bearing.py`): an angular gate that
   confirms a track from a bearing, and `ray_aligned_covariance` for the
   cross-range accuracy a camera adds once a range exists.

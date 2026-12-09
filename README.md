@@ -2289,6 +2289,18 @@ geometry do the rest. Measurements that cannot be admitted are counted by
 outcome (`transformed`, `deferred`, `rejected`) rather than silently
 dropped.
 
+To run that path in simulation, generate a feed from a scenario's ground
+truth and point a `radar_feed` sensor at it:
+
+```bash
+python tools/make_feed.py --scenario intruder --duration 30 \
+    --out feeds/intruder.ndjson
+```
+
+The generator adds range and bearing noise, so the run exercises
+admission, the declared covariance, and the rigid transform rather than
+replaying clean geometry.
+
 **What a camera can honestly contribute.** A single camera measures a
 direction, not a position, so `runtime/bearing.py` gives it two jobs that
 do not require inventing a range:
