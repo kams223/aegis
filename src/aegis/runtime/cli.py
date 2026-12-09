@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from aegis.runtime.config import (
     DEFAULT_RUNTIME_CONFIG_PATH,
     SystemConfig,
 )
+from aegis.runtime.preflight import run_preflight
 from aegis.runtime.scenario import (
     SCENARIO_NAMES,
     Scenario,
@@ -124,6 +126,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help=(
+            "check the configuration is fit to fly, then exit "
+            "(non-zero when a blocking check fails)"
+        ),
+    )
+
+    parser.add_argument(
         "--log-level",
         choices=LOG_LEVELS,
         default="INFO",
@@ -208,6 +219,30 @@ def write_report(report, path: Path) -> None:
     print(f"  report written to {path}")
 
 
+def print_preflight(report, path: Path) -> None:
+    """Print a deployment-gate report."""
+
+    print()
+    print(f"preflight {path}")
+    print()
+
+    for line in report.summary_lines():
+        print(line)
+
+    print()
+
+    if report.ready:
+        print(
+            f"READY  ({len(report.warnings)} advisory "
+            f"warning(s))"
+        )
+    else:
+        names = ", ".join(
+            check.name for check in report.blocking_failures
+        )
+        print(f"NOT READY  blocking: {names}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(argv)
@@ -216,6 +251,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = SystemConfig.from_file(arguments.config)
+
+    except (FileNotFoundError, ValueError) as error:
+        print(f"CONFIGURATION ERROR: {error}", file=sys.stderr)
+        return 1
+
+    if arguments.preflight:
+        report = run_preflight(config, environment=os.environ)
+        print_preflight(report, arguments.config)
+        return 0 if report.ready else 1
+
+    try:
         scenario = get_scenario(arguments.scenario)
         runner = SimulationRunner(
             scenario=scenario,

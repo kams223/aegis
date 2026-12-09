@@ -2216,6 +2216,27 @@ level and its reason appear in every run report, and a level change is
 logged. The rule this enforces is that a thinner picture must never
 produce more aggressive behaviour.
 
+**Deployment gate.** Before a real airframe is handed over, the
+configuration has to pass preflight:
+
+```bash
+python -m aegis.runtime --preflight --config configs/site.json
+```
+
+It exits non-zero when a blocking check fails, so it can gate a launch
+script rather than rely on someone reading output.
+
+| Blocking | Advisory |
+|---|---|
+| No sensors, or a replay recording that is missing | Simulated vehicles in the fleet |
+| No vehicles | Engagement threshold above the sensor count |
+| No `operating_volume` — containment disarmed | Console token unset |
+| Autonomous kinetic release, fail-open timeout, or human confirmation disabled | No engagement or no-fly zone (ROE fails closed) |
+
+`configs/sitl.json` passes. `configs/runtime.json` is refused: it declares
+no containment volume, which is correct for a simulator configuration and
+wrong for a field one.
+
 **Where evidence enters the tracker.** `runtime/ingest.py` is the single
 crossing between the strict evidence contracts and the fast tracking path.
 A radar detection goes through `admit_batch` — which demands an explicit
@@ -2636,6 +2657,7 @@ Example pipeline configuration:
 | Failsafe supervision | **Implemented** | Heartbeat, GPS, battery, and containment checks; escalation to LAND; authority dropped and engagements aborted before the safety command |
 | Degradation policy | **Implemented** | Sensor health maps to `FULL`/`REDUCED`/`MINIMAL`/`BLIND`; consulted before designation, engagement, and tasking |
 | Evidence ingest bridge | **Implemented, not yet wired to a driver** | Radar polar → `admit_batch` → `transform_measurement` → `Detection3D`; refuses rather than fabricating geometry or accuracy |
+| Deployment preflight | **Implemented** | `--preflight` refuses a configuration with no containment volume, no sensors, or loosened engagement governance |
 | MAVLink vehicle adapter | **Implemented, untested on hardware** | PX4/ArduPilot commands and telemetry with explicit ENU↔NED conversion; `engage_target` raises by design |
 | Sentinel controller | **Implemented** | Standoff investigate; confirmation deferred to IFF |
 | Interceptor controller | **Simulated** | Engagement speed and range are configurable; the outcome is still set by the controller |

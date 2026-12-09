@@ -6,6 +6,21 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- Deployment preflight (`runtime/preflight.py`): blocking checks for
+  sensors, available recordings, vehicles, the containment volume, and
+  engagement governance; advisory checks for simulated vehicles,
+  impossible degradation thresholds, an unset console token, and a
+  missing authorising zone. `--preflight` prints the report and exits
+  non-zero on a blocking failure, so it can gate a launch script.
+- `tests/test_preflight.py`: 14 tests, including the two shipped
+  configurations (SITL passes, the simulator config is refused for
+  having no containment volume).
+- Behaviour tests for the SITL findings in the MAVLink adapter: 1 Hz GCS
+  heartbeat, `GLOBAL_POSITION_INT` AMSL, `NAV_TAKEOFF` targeting AMSL
+  plus relative altitude with NaN lat/lon, draining inbound traffic
+  before a setpoint, and `connect()` polling for a heartbeat. The
+  transport tests inject the pymavlink connection, so pymavlink is still
+  not required.
 - Evidence ingest bridge (`runtime/ingest.py`): radar polar detections
   now cross from the strict SF-1 admission and geometry contracts into
   the operational tracker. `RadarIngest` builds the observation and
