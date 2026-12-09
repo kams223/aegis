@@ -24,6 +24,7 @@ once, on the first setpoint, and callers are expected to keep commanding
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
@@ -103,6 +104,7 @@ class MavlinkTelemetry:
     gps_fix: int = 0
     armed: bool = False
     heartbeat_age_s: float = 999.0
+    amsl_m: float = 0.0
 
 
 class MavlinkLink(Protocol):
@@ -152,10 +154,21 @@ class PyMavlinkLink:
         self.target_component = target_component
         self._telemetry = MavlinkTelemetry()
         self._last_heartbeat: float | None = None
+        self._last_sent_heartbeat: float = 0.0
 
     # -- inbound ------------------------------------------------------
 
     def telemetry(self) -> MavlinkTelemetry:
+        now = time.monotonic()
+        if now - self._last_sent_heartbeat >= 1.0:
+            self._mav.mav.heartbeat_send(
+                self._mavutil.mavlink.MAV_TYPE_GCS,
+                self._mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                0,
+                0,
+                0,
+            )
+            self._last_sent_heartbeat = now
         self._drain()
 
         if self._last_heartbeat is None:
@@ -202,6 +215,9 @@ class PyMavlinkLink:
         elif kind == "GPS_RAW_INT":
             self._telemetry.gps_fix = int(message.fix_type)
 
+        elif kind == "GLOBAL_POSITION_INT":
+            self._telemetry.amsl_m = float(message.alt) / 1000.0
+
         elif kind == "SYS_STATUS":
             remaining = message.battery_remaining
 
@@ -244,6 +260,7 @@ class PyMavlinkLink:
             type_mask = 0b101111111000
             yaw_rad = math.radians(yaw_deg)
 
+        self._drain()
         self._mav.mav.set_position_target_local_ned_send(
             0,
             self.target_system,
@@ -332,7 +349,11 @@ class MAVLinkDrone(DroneInterface):
 
             self._link = factory()
 
+        deadline = time.monotonic() + self._heartbeat_timeout_s
         telemetry = self._link.telemetry()
+        while telemetry.heartbeat_age_s > self._heartbeat_timeout_s and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+            telemetry = self._link.telemetry()
 
         if telemetry.heartbeat_age_s > self._heartbeat_timeout_s:
             raise ConnectionError(
@@ -441,9 +462,12 @@ class MAVLinkDrone(DroneInterface):
         self._state = DroneState.DISARMED
 
     async def takeoff(self, altitude_m: float) -> None:
-        self._require_link().command_long(
+        link = self._require_link()
+        amsl = link.telemetry().amsl_m
+        nan = float("nan")
+        link.command_long(
             MAV_CMD_NAV_TAKEOFF,
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, altitude_m),
+            (0.0, 0.0, 0.0, nan, nan, nan, amsl + altitude_m),
         )
         self._state = DroneState.TAKEOFF
 

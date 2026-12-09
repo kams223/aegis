@@ -124,8 +124,11 @@ async def fly(
     # 2. grant authority, then arm and climb
     authority.grant(target, "sitl smoke")
 
-    await guarded.arm()
-    await _wait_for(_is_armed(drone), timeout_s, "armed")
+    async def _arm_and_check() -> bool:
+        await guarded.arm()
+        return await _is_armed(drone)
+
+    await _wait_for(_arm_and_check, timeout_s, "armed")
     print(f"[{target}] armed")
 
     await guarded.takeoff(altitude)

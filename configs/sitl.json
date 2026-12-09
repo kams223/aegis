@@ -44,7 +44,7 @@
         "secret": "sitl-interceptor-secret"
       },
       "params": {
-        "connection": "udp:127.0.0.1:14540",
+        "connection": "udpin:127.0.0.1:14540",
         "source_system": 255,
         "target_system": 1,
         "target_component": 1,
@@ -62,7 +62,7 @@
         "secret": "sitl-sentinel-secret"
       },
       "params": {
-        "connection": "udp:127.0.0.1:14541",
+        "connection": "udpin:127.0.0.1:14541",
         "source_system": 255,
         "target_system": 2,
         "target_component": 1,
