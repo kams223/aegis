@@ -6,6 +6,12 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- Camera contributions (`runtime/bearing.py`): an angular gate that
+  confirms a track from a bearing, and `ray_aligned_covariance` for the
+  cross-range accuracy a camera adds once a range exists.
+  `TrackManager.confirm_observation` records the contributing sensor
+  without touching the state estimate, so bearing-only evidence never
+  double-counts the ranging sensor.
 - Raw radar feed adapter (`sensors/radar_feed.py`): reads an NDJSON feed
   of polar measurements and pushes each through `RadarIngest`, so
   admission, the declared covariance, and the rigid transform run on

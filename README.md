@@ -2289,6 +2289,22 @@ geometry do the rest. Measurements that cannot be admitted are counted by
 outcome (`transformed`, `deferred`, `rejected`) rather than silently
 dropped.
 
+**What a camera can honestly contribute.** A single camera measures a
+direction, not a position, so `runtime/bearing.py` gives it two jobs that
+do not require inventing a range:
+
+- **confirmation** — if the ray passes within an angular gate of a track,
+  the camera is recorded as a contributing sensor on that track. The
+  state estimate is untouched, because using the radar's own position as
+  a camera measurement would count the same evidence twice;
+- **cross-range accuracy** — once a range exists, the camera's angle
+  tightens the error across the ray while the ranging sensor keeps the
+  error along it. `ray_aligned_covariance` returns that 3×3 in ENU.
+
+Two bearings do intersect, but the resulting covariance is not linear.
+Aegis does not estimate a position from rays alone, and says so rather
+than pretending otherwise.
+
 ## Sentinel drones
 
 Sentinels are the eyes of the fleet. They do not engage.
@@ -2681,6 +2697,7 @@ Example pipeline configuration:
 | Evidence ingest bridge | **Implemented; driven by `radar_feed`** | Radar polar → `admit_batch` → `transform_measurement` → `Detection3D`; refuses rather than fabricating geometry or accuracy |
 | Deployment preflight | **Implemented** | `--preflight` refuses a configuration with no containment volume, no sensors, or loosened engagement governance |
 | Session capture | **Implemented** | `--record` writes detections and decisions as NDJSON that the replay adapter reads back |
+| Camera contribution | **Partial** | A bearing confirms a track and tightens cross-range error once a range exists; no position is estimated from a single ray |
 | MAVLink vehicle adapter | **Implemented, untested on hardware** | PX4/ArduPilot commands and telemetry with explicit ENU↔NED conversion; `engage_target` raises by design |
 | Sentinel controller | **Implemented** | Standoff investigate; confirmation deferred to IFF |
 | Interceptor controller | **Simulated** | Engagement speed and range are configurable; the outcome is still set by the controller |
