@@ -173,6 +173,22 @@ def test_degradation_threshold_above_the_sensor_count_is_advisory():
 # ---------------------------------------------------------------------------
 
 
+def test_a_designation_threshold_the_site_cannot_meet_is_advisory():
+    """A single-sensor site with the shipped threshold can never designate."""
+
+    def mutate(document):
+        document["degradation"][
+            "minimum_sensors_for_designation"
+        ] = 2
+
+    report = run_preflight(_load(SITL, mutate))
+
+    advisory = _check(report, "degradation")
+
+    assert advisory.passed is False
+    assert "need 2 of 1" in advisory.detail
+
+
 def test_assert_ready_names_the_blocking_failures():
     report = run_preflight(_load(RUNTIME))
 

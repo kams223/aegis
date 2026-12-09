@@ -297,15 +297,20 @@ def _advisories(
         )
     )
 
-    floor = config.degradation.minimum_sensors_for_engagement
+    # designation is gated at least as strictly as engagement, so warn on
+    # whichever threshold a site cannot actually satisfy
+    floor = max(
+        config.degradation.minimum_sensors_for_engagement,
+        config.degradation.minimum_sensors_for_designation,
+    )
 
     checks.append(
         Check(
             "degradation",
             floor <= len(config.sensors),
             False,
-            f"engagement needs {floor} of {len(config.sensors)} "
-            "sensors",
+            f"designation and engagement need {floor} of "
+            f"{len(config.sensors)} sensors",
         )
     )
 
