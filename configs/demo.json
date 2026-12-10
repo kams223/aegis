@@ -33,6 +33,7 @@
         "translation_m": [0.0, 0.0, 10.0],
         "frame_id": "enu:site",
         "max_age_seconds": 2.0,
+        "max_range_m": 2000.0,
         "sensor_variance": [25.0, 3.0e-5, 3.0e-5],
         "projected_covariance": [
           [25.0, 0.0, 0.0],
@@ -54,7 +55,7 @@
         "secret": "demo-sentinel-secret"
       },
       "params": {
-        "connection": "udpin:0.0.0.0:14540",
+        "connection": "udpin:127.0.0.1:14540",
         "source_system": 255,
         "target_system": 1,
         "target_component": 1,
@@ -72,7 +73,7 @@
         "secret": "demo-interceptor-secret"
       },
       "params": {
-        "connection": "udpin:0.0.0.0:14541",
+        "connection": "udpin:127.0.0.1:14541",
         "source_system": 255,
         "target_system": 2,
         "target_component": 1,

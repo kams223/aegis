@@ -27,9 +27,21 @@ import random
 import socket
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "src")
+)
+
+from aegis.core.coordinates import (  # noqa: E402
+    EnuOrigin,
+    GeoPosition,
+    geo_to_enu,
+)
 
 DEFAULT_RATE_HZ = 10.0
 DEFAULT_SOURCE_SYSTEM = 254
+DEFAULT_ORIGIN = "47.397742,8.545594,488.0"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,6 +94,15 @@ def main(argv: list[str] | None = None) -> int:
         help="bearing noise standard deviation (default: 0.3)",
     )
     parser.add_argument(
+        "--origin",
+        default=DEFAULT_ORIGIN,
+        metavar="LAT,LON,ALT",
+        help=(
+            "ENU origin, matching the Aegis configuration "
+            f"(default: {DEFAULT_ORIGIN})"
+        ),
+    )
+    parser.add_argument(
         "--labels",
         nargs="+",
         default=None,
@@ -101,7 +122,12 @@ def main(argv: list[str] | None = None) -> int:
         host, port_text = arguments.target.rsplit(":", 1)
         port = int(port_text)
 
-    except ValueError as error:
+        lat, lon, alt = (
+            float(part) for part in arguments.origin.split(",")
+        )
+        origin = EnuOrigin(GeoPosition(lat=lat, lon=lon, alt=alt))
+
+    except (TypeError, ValueError) as error:
         print(f"ARGUMENT ERROR: {error}", file=sys.stderr)
         return 2
 
@@ -129,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
 
     connections = []
     positions: list[tuple[float, float, float] | None] = []
+    sources: list[str] = []
 
     for endpoint in arguments.hostiles:
         try:
@@ -147,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         positions.append(None)
+        sources.append("waiting")
 
     sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     rng = random.Random(7)
@@ -163,19 +191,54 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             for index, connection in enumerate(connections):
                 while True:
-                    message = connection.recv_match(
-                        type="LOCAL_POSITION_NED", blocking=False
-                    )
+                    message = connection.recv_match(blocking=False)
 
                     if message is None:
                         break
 
-                    # NED (north, east, down) -> ENU (east, north, up)
-                    positions[index] = (
-                        float(message.y),
-                        float(message.x),
-                        -float(message.z),
-                    )
+                    kind = message.get_type()
+
+                    if kind == "GLOBAL_POSITION_INT":
+                        # lat/lon are degE7, alt is millimetres AMSL, so
+                        # every vehicle lands in one shared frame whatever
+                        # its own EKF origin happens to be
+                        if (
+                            abs(message.lat) < 1000
+                            and abs(message.lon) < 1000
+                        ):
+                            continue  # no global fix yet
+
+                        try:
+                            geo = GeoPosition(
+                                lat=message.lat / 1e7,
+                                lon=message.lon / 1e7,
+                                alt=message.alt / 1000.0,
+                            )
+
+                        except ValueError:
+                            continue
+
+                        enu = geo_to_enu(geo, origin)
+
+                        positions[index] = (
+                            enu.east,
+                            enu.north,
+                            enu.up,
+                        )
+                        sources[index] = "global"
+
+                    elif kind == "LOCAL_POSITION_NED":
+                        # per-vehicle local origin: only a fallback, and
+                        # never a substitute for the shared frame
+                        if sources[index] == "global":
+                            continue
+
+                        positions[index] = (
+                            float(message.y),
+                            float(message.x),
+                            -float(message.z),
+                        )
+                        sources[index] = "local"
 
             now = time.time()
             emitted = 0
@@ -224,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
 
             if now - last_report >= 1.0:
                 last_report = now
-                _report(labels, positions, emitted)
+                _report(labels, positions, sources, emitted)
 
             time.sleep(period)
 
@@ -237,18 +300,24 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _report(labels, positions, emitted) -> None:
+def _report(labels, positions, sources, emitted) -> None:
     parts = []
 
-    for label, position in zip(labels, positions):
+    for label, position, source in zip(labels, positions, sources):
         if position is None:
             parts.append(f"{label}: waiting")
         else:
             parts.append(
                 f"{label}: "
                 f"({position[0]:.0f}, {position[1]:.0f}, "
-                f"{position[2]:.0f})"
+                f"{position[2]:.0f}) [{source}]"
             )
+
+    if "local" in sources:
+        parts.append(
+            "WARNING: LOCAL_POSITION_NED is per-vehicle, not a shared "
+            "frame — ranges will be wrong"
+        )
 
     print(f"{emitted} records/s | " + " | ".join(parts))
 

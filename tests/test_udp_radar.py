@@ -150,6 +150,36 @@ async def test_no_traffic_is_an_empty_poll():
         await adapter.close()
 
 
+async def test_records_beyond_the_radar_range_are_rejected():
+    """A teleporting measurement must not be able to invent tracks."""
+
+    adapter = await _opened(max_range_m=5000.0)
+
+    try:
+        _send(adapter, [_record(range_m=20_000.0)])
+        await _deliver()
+
+        assert await adapter.poll() == []
+        assert adapter.out_of_range == 1
+
+    finally:
+        await adapter.close()
+
+
+async def test_a_measurement_inside_the_range_is_admitted():
+    adapter = await _opened(max_range_m=5000.0)
+
+    try:
+        _send(adapter, [_record(range_m=4_000.0)])
+        await _deliver()
+
+        assert len(await adapter.poll()) == 1
+        assert adapter.out_of_range == 0
+
+    finally:
+        await adapter.close()
+
+
 async def test_an_ephemeral_bind_reports_its_port():
     adapter = await _opened()
 
@@ -177,6 +207,7 @@ def test_composition_builds_udp_radar():
             "host": "127.0.0.1",
             "port": 14601,
             "translation_m": [0.0, 0.0, 10.0],
+            "max_range_m": 2500.0,
         },
     )
 
@@ -184,6 +215,7 @@ def test_composition_builds_udp_radar():
 
     assert isinstance(adapter, UdpRadarAdapter)
     assert adapter.port == 14601
+    assert adapter.max_range_m == pytest.approx(2500.0)
 
 
 def test_udp_radar_is_a_known_adapter():

@@ -310,6 +310,7 @@ def build_sensor(
                 params.get("clock_domain", "aegis:run")
             ),
             max_age_seconds=params.get("max_age_seconds", 2.0),
+            max_range_m=float(params.get("max_range_m", 5000.0)),
         )
 
     raise ValueError(

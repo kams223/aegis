@@ -45,10 +45,11 @@ They take off, then fly toward the site on two bearings 45° apart.
 ```bash
 python tools/demo/radar_bridge.py \
     --hostiles udpin:0.0.0.0:14542 udpin:0.0.0.0:14543 \
-    --target 127.0.0.1:14600 --rate 10
+    --target 127.0.0.1:14600 --rate 10 \
+    --origin 47.397742,8.545594,488.0
 ```
 
-It prints once a second: `10 records/s | intruder-1: (280, -120, 40) | …`
+It prints once a second: `10 records/s | intruder-1: (280, -120, 40) [global] | …`
 
 **Terminal 4 — Aegis**
 
@@ -91,6 +92,29 @@ a live MAVLink session is not done yet; today the console serves the
 simulated `AegisService`, not this runner. Use `--operator deny` to watch
 the same approach be detected and *not* engaged — that comparison is the
 point of the demo.
+
+## Frames and ranges
+
+Every vehicle has to be expressed in the **same** ENU frame as the
+`origin` in `configs/demo.json`. `LOCAL_POSITION_NED` is not that frame:
+each PX4 instance counts from its own EKF origin, so two vehicles sharing
+one Gazebo world can still report positions kilometres apart.
+
+`radar_bridge.py` therefore prefers `GLOBAL_POSITION_INT` and converts
+lat/lon/AMSL through `--origin`. Its once-a-second line tags each vehicle
+`[global]` or `[local]`; if you see `[local]`, the numbers are not
+comparable and ranges will be wrong.
+
+`udp_radar` also enforces `max_range_m` (2000 m in `configs/demo.json`).
+A measurement beyond that is counted in `out_of_range` and dropped rather
+than handed to the tracker.
+
+This is worth more than it sounds. The first live run used per-vehicle
+local positions, which put both intruders 19–30 km away and teleporting
+at roughly 200 km/s. The association gate refused to match them — which
+is the gate doing its job — and the tracker produced 147 tracks from 288
+detections. The resulting cycle overrun then tripped the heartbeat
+failsafe on `sentinel_01`. The gate was right; the input was wrong.
 
 ## If nothing happens
 

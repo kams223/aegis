@@ -58,6 +58,7 @@ class UdpRadarAdapter(SensorAdapter):
         frame_id: str = "enu:site",
         clock_domain: str = "aegis:run",
         max_age_seconds: float | None = 2.0,
+        max_range_m: float = 5000.0,
         source_session_id: str = "udp-radar",
     ) -> None:
         super().__init__(sensor_id, sensor_type, mount)
@@ -76,6 +77,7 @@ class UdpRadarAdapter(SensorAdapter):
         self._frame_id = frame_id
         self._clock_domain = clock_domain
         self._max_age_seconds = max_age_seconds
+        self._max_range_m = float(max_range_m)
         self._source_session_id = source_session_id
 
         self._socket: socket.socket | None = None
@@ -85,6 +87,7 @@ class UdpRadarAdapter(SensorAdapter):
 
         self.outcomes: dict[str, int] = {}
         self.dropped = 0
+        self.out_of_range = 0
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -110,6 +113,7 @@ class UdpRadarAdapter(SensorAdapter):
         self._healthy = True
         self.outcomes = {}
         self.dropped = 0
+        self.out_of_range = 0
         self._sequence = 0
 
         self._ingest = RadarIngest(
@@ -176,6 +180,13 @@ class UdpRadarAdapter(SensorAdapter):
             self.dropped += 1
             return None
 
+        # A radar has a range. A measurement outside it is a fault in the
+        # producer, not something to hand the tracker as a teleport: one
+        # bad frame must not be able to invent hundreds of tracks.
+        if measurement.range_m > self._max_range_m:
+            self.out_of_range += 1
+            return None
+
         result = self._ingest.ingest(
             observation_id=str(
                 record.get("observation_id", self._sequence)
@@ -221,6 +232,10 @@ class UdpRadarAdapter(SensorAdapter):
     # ------------------------------------------------------------------
     # metadata
     # ------------------------------------------------------------------
+
+    @property
+    def max_range_m(self) -> float:
+        return self._max_range_m
 
     def get_info(self) -> SensorInfo:
         return SensorInfo(
