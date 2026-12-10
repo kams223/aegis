@@ -92,22 +92,35 @@ function renderTracks(tracks) {
   const body = document.getElementById("tracks");
 
   if (!tracks || !tracks.length) {
-    body.innerHTML = '<tr><td colspan="7" class="empty">no active tracks</td></tr>';
+    body.innerHTML = '<tr><td colspan="8" class="empty">no active tracks</td></tr>';
     return;
   }
 
   body.innerHTML = tracks.map(function (track) {
     const pos = track.position;
+    const id = escapeHtml(track.track_id);
+    const locked = track.locked_by
+      ? ' <span class="pill">locked: ' + escapeHtml(track.locked_by) + "</span>"
+      : "";
+    const actions = [
+      '<button class="small" data-op="investigate" data-track="' + id + '">investigate</button>',
+      track.locked_by
+        ? '<button class="small" data-op="unlock" data-track="' + id + '">unlock</button>'
+        : '<button class="small primary" data-op="lock" data-track="' + id + '">lock</button>',
+      '<button class="small" data-op="engage" data-track="' + id + '">engage</button>',
+      '<button class="small" data-op="clear" data-track="' + id + '">clear</button>',
+    ].join(" ");
     return [
       '<tr>',
       "<td>" + escapeHtml(track.track_id) + "</td>",
-      '<td class="iff-' + escapeHtml(track.iff) + '">' + escapeHtml(track.iff) + "</td>",
+      '<td class="iff-' + escapeHtml(track.iff) + '">' + escapeHtml(track.iff) + locked + "</td>",
       "<td>" + escapeHtml(track.threat_level) + " " +
         Number(track.threat_score).toFixed(2) + "</td>",
       "<td>" + pos.x + ", " + pos.y + ", " + pos.z + "</td>",
       "<td>" + track.observations + "</td>",
       "<td>" + escapeHtml((track.sensors || []).join(" ")) + "</td>",
       "<td>" + escapeHtml(track.engagement_state || "—") + "</td>",
+      "<td>" + actions + "</td>",
       "</tr>",
     ].join("");
   }).join("");
@@ -292,11 +305,59 @@ async function act(action, engagementId) {
 }
 
 /* ------------------------------------------------------------------ */
+/* operator commands                                                  */
+/* ------------------------------------------------------------------ */
+
+function operatorName() {
+  return (localStorage.getItem("aegis.operator") || "").trim();
+}
+
+function setOperatorName(value) {
+  localStorage.setItem("aegis.operator", value);
+}
+
+async function operate(op, trackId) {
+  const operator = operatorName();
+
+  if (!operator) {
+    message("Set an operator name before commanding.");
+    return;
+  }
+
+  try {
+    await api(
+      "/tracks/" + encodeURIComponent(trackId) + "/" + op +
+        "?operator=" + encodeURIComponent(operator),
+      { method: "POST" }
+    );
+    message(op + " " + trackId + " accepted");
+    await refresh();
+
+  } catch (error) {
+    message(op + " refused: " + error.message);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* wiring                                                             */
 /* ------------------------------------------------------------------ */
 
 document.addEventListener("DOMContentLoaded", function () {
   document.getElementById("token").value = token();
+  document.getElementById("operator-name").value = operatorName();
+
+  document.getElementById("operator-name").addEventListener("change", function () {
+    setOperatorName(document.getElementById("operator-name").value.trim());
+    message("");
+  });
+
+  document.getElementById("tracks").addEventListener("click", function (event) {
+    const button = event.target.closest("[data-op]");
+
+    if (button) {
+      operate(button.dataset.op, button.dataset.track);
+    }
+  });
 
   document.getElementById("save-token").addEventListener("click", function () {
     setToken(document.getElementById("token").value.trim());
