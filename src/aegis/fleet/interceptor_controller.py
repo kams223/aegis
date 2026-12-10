@@ -109,9 +109,31 @@ class InterceptorController:
                 await drone.goto(
                     ip_x,
                     ip_y,
-                    ip_z,
+                    self._above_terrain(ip_x, ip_y, ip_z),
                     speed=self._engagement_speed,
                 )
+
+    # set by the runtime when a survey is configured; absent means the
+    # ground is unknown and nothing is clamped
+    terrain = None
+    safety_margin_m = 30.0
+
+    def _above_terrain(self, x: float, y: float, z: float) -> float:
+        """Never command a descent into ground the survey can see.
+
+        Outside coverage the height is unknown, so the command stands:
+        the terrain mask refuses to invent a hill it did not survey.
+        """
+
+        if self.terrain is None:
+            return z
+
+        ground = self.terrain.height_at(x, y)
+
+        if ground is None:
+            return z
+
+        return max(z, ground + self.safety_margin_m)
 
     async def _standby(self, drone: DroneInterface) -> None:
         """Keep interceptor airborne and ready."""
