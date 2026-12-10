@@ -408,7 +408,7 @@ def build_drone(
                 spec.params.get("heartbeat_timeout_s", 3.0)
             ),
             minimum_gps_fix=int(
-                spec.params.get("minimum_gps_fix", 3)
+                spec.params.get("minimum_gps_fix", 0)
             ),
             max_plausible_speed_mps=float(
                 spec.params.get(

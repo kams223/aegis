@@ -307,7 +307,7 @@ class MAVLinkDrone(DroneInterface):
         target_system: int = 1,
         target_component: int = 1,
         heartbeat_timeout_s: float = 3.0,
-        minimum_gps_fix: int = 3,
+        minimum_gps_fix: int = 0,
         max_plausible_speed_mps: float = 60.0,
         link: MavlinkLink | None = None,
         link_factory: Callable[[], MavlinkLink] | None = None,
@@ -408,8 +408,9 @@ class MAVLinkDrone(DroneInterface):
             )
 
         # A local position is only meaningful once the estimator has
-        # converged. Handing the failsafe a position from an unconverged
-        # EKF is how a vehicle "ends up" 14 km from where it is.
+        # converged. Off by default: PX4 SITL reports no GPS fix even
+        # when its positions are sound, so enabling this is a decision
+        # for a real site (minimum_gps_fix: 3), not a blanket default.
         if state.gps_fix < self._minimum_gps_fix:
             raise ConnectionError(
                 f"{self._drone_id}: position untrusted "

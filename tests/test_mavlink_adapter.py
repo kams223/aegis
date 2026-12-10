@@ -659,14 +659,27 @@ async def test_connect_gives_up_after_the_timeout():
 
 
 async def test_telemetry_refuses_a_position_without_a_gps_fix():
-    """An unconverged estimator must not report a position."""
+    """Opt-in for real sites: an unconverged estimator has no position."""
 
     drone, fake = await _connected()
+    drone._minimum_gps_fix = 3
 
     fake.state.gps_fix = 0
 
     with pytest.raises(ConnectionError, match="position untrusted"):
         await drone.get_telemetry()
+
+
+async def test_the_gps_gate_is_off_by_default():
+    """PX4 SITL reports no fix while its positions are sound."""
+
+    drone, fake = await _connected()
+
+    fake.state.gps_fix = 0
+
+    telemetry = await drone.get_telemetry()
+
+    assert telemetry is not None
 
 
 async def test_telemetry_refuses_an_impossible_jump():
