@@ -46,6 +46,10 @@ from aegis.sensors.radar_feed import (
     RadarFeedAdapter,
 )
 from aegis.sensors.replay import ReplayAdapter
+from aegis.sensors.stereo_camera import (
+    CameraCalibration,
+    StereoCameraAdapter,
+)
 from aegis.sensors.udp_radar import (
     DEFAULT_PROJECTED_COVARIANCE as UDP_PROJECTED_COVARIANCE,
     DEFAULT_SENSOR_VARIANCE as UDP_SENSOR_VARIANCE,
@@ -313,6 +317,35 @@ def build_sensor(
             max_range_m=float(params.get("max_range_m", 5000.0)),
         )
 
+    if spec.adapter == "stereo_camera":
+        left = params.get("left")
+        right = params.get("right")
+
+        if not left or not right:
+            raise ValueError(
+                f"sensor {spec.sensor_id!r}: stereo_camera needs "
+                "params.left and params.right calibrations"
+            )
+
+        return StereoCameraAdapter(
+            sensor_id=spec.sensor_id,
+            left=_camera_calibration(left),
+            right=_camera_calibration(right),
+            left_endpoint=(
+                str(left.get("host", "127.0.0.1")),
+                int(left.get("port", 14700)),
+            ),
+            right_endpoint=(
+                str(right.get("host", "127.0.0.1")),
+                int(right.get("port", 14701)),
+            ),
+            pairing_tolerance_s=float(
+                params.get("pairing_tolerance_s", 0.25)
+            ),
+            max_range_m=float(params.get("max_range_m", 3000.0)),
+            min_angle_deg=float(params.get("min_angle_deg", 5.0)),
+        )
+
     raise ValueError(
         f"sensor {spec.sensor_id!r}: unsupported adapter "
         f"{spec.adapter!r}"
@@ -509,4 +542,34 @@ def build_system(config: SystemConfig) -> SystemComponents:
         engagements=EngagementManager(fleet),
         assigner=TaskAssigner(fleet, authority),
         selector=CountermeasureSelector(),
+    )
+
+def _camera_calibration(raw) -> CameraCalibration:
+    """Build one camera calibration from a JSON object."""
+
+    rotation = raw.get("rotation")
+
+    return CameraCalibration(
+        sensor_id=str(raw.get("sensor_id", "camera")),
+        fx_px=float(raw["fx_px"]),
+        fy_px=float(raw["fy_px"]),
+        cx_px=float(raw["cx_px"]),
+        cy_px=float(raw["cy_px"]),
+        rotation_optical_to_enu=(
+            (
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
+            )
+            if rotation is None
+            else tuple(
+                tuple(float(value) for value in row)
+                for row in rotation
+            )
+        ),
+        translation_m=tuple(
+            float(value)
+            for value in raw.get("translation_m", (0.0, 0.0, 0.0))
+        ),
+        sigma_rad=float(raw.get("sigma_rad", 0.003)),
     )
