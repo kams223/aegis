@@ -258,6 +258,14 @@ class SimulationRunner:
         self._period = 1.0 / self.config.fusion_rate_hz
 
         self.components = build_system(self.config)
+
+        # the controller must not fly into ground the survey can see
+        if self.terrain is not None:
+            controller = self.components.interceptor_controller
+            controller.terrain = self.terrain
+            controller.safety_margin_m = (
+                self.config.terrain.safety_margin_m
+            )
         self._register_scenario_assets()
 
         self.runtime = AegisRuntime(self.config)
