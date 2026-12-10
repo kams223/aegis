@@ -525,7 +525,7 @@ class AegisService:
                 f"unknown engagement {engagement_id!r}"
             )
 
-        runner.operator_console.approve(engagement_id)
+        runner.operator_console.approve(engagement_id, operator)
         self._record_decision(engagement_id, "approved", operator)
 
         logger.warning(

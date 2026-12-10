@@ -31,6 +31,7 @@ class EngagementRecord:
     state: EngagementState = EngagementState.QUEUED
     created_at_utc: float = field(default_factory=time.time)
     approved_at_utc: float | None = None
+    approved_by: str = ""
     completed_at_utc: float | None = None
     result_summary: str = ""
 
@@ -77,12 +78,19 @@ class EngagementManager:
         if record:
             record.state = EngagementState.AWAITING_HUMAN
 
-    def approve(self, engagement_id: str) -> None:
-        """Human operator approves the engagement."""
+    def approve(
+        self, engagement_id: str, operator: str = ""
+    ) -> None:
+        """Human operator approves the engagement.
+
+        The approving operator is stored on the record, because an
+        approval that cannot be attributed is not a human decision.
+        """
         record = self._records.get(engagement_id)
         if record:
             record.state = EngagementState.APPROVED
             record.approved_at_utc = time.time()
+            record.approved_by = operator
 
     def deny(self, engagement_id: str) -> None:
         """Human operator denies the engagement."""
