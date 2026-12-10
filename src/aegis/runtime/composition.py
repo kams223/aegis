@@ -46,6 +46,7 @@ from aegis.sensors.radar_feed import (
     RadarFeedAdapter,
 )
 from aegis.sensors.replay import ReplayAdapter
+from aegis.sensors.adsb_feed import AdsbFeedAdapter
 from aegis.sensors.stereo_camera import (
     CameraCalibration,
     StereoCameraAdapter,
@@ -134,6 +135,7 @@ def build_extrinsics(spec: SensorConfig) -> SensorExtrinsics:
 def build_sensor(
     spec: SensorConfig,
     extrinsics: SensorExtrinsics,
+    origin=None,
 ) -> SensorAdapter:
     """Instantiate the adapter named by a sensor entry."""
 
@@ -346,6 +348,23 @@ def build_sensor(
             min_angle_deg=float(params.get("min_angle_deg", 5.0)),
         )
 
+    if spec.adapter == "adsb_feed":
+        if origin is None:
+            raise ValueError(
+                f"sensor {spec.sensor_id!r}: adsb_feed needs the "
+                "site origin to place contacts in ENU"
+            )
+
+        return AdsbFeedAdapter(
+            sensor_id=spec.sensor_id,
+            origin=origin,
+            host=str(params.get("host", "127.0.0.1")),
+            port=int(params.get("port", 30003)),
+            protocol=str(params.get("protocol", "udp")),
+            mount=spec.mount,
+            max_range_m=float(params.get("max_range_m", 50_000.0)),
+        )
+
     raise ValueError(
         f"sensor {spec.sensor_id!r}: unsupported adapter "
         f"{spec.adapter!r}"
@@ -473,7 +492,11 @@ def build_system(config: SystemConfig) -> SystemComponents:
 
     for sensor_spec in config.sensors:
         extrinsics = build_extrinsics(sensor_spec)
-        sensors.append(build_sensor(sensor_spec, extrinsics))
+        sensors.append(
+            build_sensor(
+                sensor_spec, extrinsics, origin=config.enu_origin
+            )
+        )
         sensor_configs[sensor_spec.sensor_id] = sensor_spec
 
     fleet = FleetManager()
