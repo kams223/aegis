@@ -15,6 +15,8 @@ physical system attached.
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 import math
 from dataclasses import dataclass, field, replace
@@ -737,12 +739,19 @@ class SimulationRunner:
         for drone_id, drone in self.components.drones.items():
             spec = self.components.drone_configs[drone_id]
 
+            await drone.connect()
+
             # starting a session is the act that grants Aegis control
             self.components.authority.grant(
                 drone_id, reason="session start"
             )
 
-            await drone.arm()
+            for _ in range(40):
+                await drone.arm()
+                if (await drone.get_telemetry()).is_armed:
+                    break
+                await asyncio.sleep(0.1)
+
             await drone.takeoff(
                 float(
                     spec.params.get("takeoff_altitude_m", 25.0)
@@ -755,6 +764,8 @@ class SimulationRunner:
         finally:
             await self.runtime.stop()
             self.components.authority.drop_all("session end")
+            for drone in self.components.drones.values():
+                await drone.disconnect()
 
         return self.build_report(duration)
 
