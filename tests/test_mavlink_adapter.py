@@ -6,6 +6,7 @@ authority interaction testable in CI while the real transport stays
 behind :class:`PyMavlinkLink`.
 """
 
+import asyncio
 import math
 from contextlib import contextmanager
 from pathlib import Path
@@ -48,7 +49,7 @@ class FakeLink:
         self.setpoints: list[dict] = []
         self.closed = False
         self.state = telemetry or MavlinkTelemetry(
-            heartbeat_age_s=0.1
+            heartbeat_age_s=0.1, gps_fix=3
         )
 
     def command_long(self, command, params):
@@ -655,6 +656,55 @@ async def test_connect_gives_up_after_the_timeout():
         await drone.connect()
 
     assert link.polls > 1
+
+
+async def test_telemetry_refuses_a_position_without_a_gps_fix():
+    """An unconverged estimator must not report a position."""
+
+    drone, fake = await _connected()
+
+    fake.state.gps_fix = 0
+
+    with pytest.raises(ConnectionError, match="position untrusted"):
+        await drone.get_telemetry()
+
+
+async def test_telemetry_refuses_an_impossible_jump():
+    drone, fake = await _connected()
+
+    await drone.get_telemetry()
+
+    await asyncio.sleep(0.06)
+    fake.state.north_m = 1_000_000.0
+
+    with pytest.raises(ConnectionError, match="position untrusted"):
+        await drone.get_telemetry()
+
+
+async def test_telemetry_accepts_a_plausible_move():
+    drone, fake = await _connected()
+
+    await drone.get_telemetry()
+
+    await asyncio.sleep(0.06)
+    fake.state.north_m = 1.0
+
+    telemetry = await drone.get_telemetry()
+
+    assert telemetry.y == pytest.approx(1.0)
+
+
+async def test_a_second_read_in_the_same_cycle_is_not_a_jump():
+    """Several callers poll telemetry per cycle; jitter is not teleporting."""
+
+    drone, fake = await _connected()
+
+    await drone.get_telemetry()
+    fake.state.north_m = 0.02
+
+    telemetry = await drone.get_telemetry()
+
+    assert telemetry.y == pytest.approx(0.02)
 
 
 def test_sitl_configuration_listens_on_udp_endpoints():
