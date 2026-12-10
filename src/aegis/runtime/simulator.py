@@ -38,6 +38,7 @@ from aegis.runtime.config import (
 from aegis.runtime.degradation import DegradationPolicy
 from aegis.runtime.operator import OperatorIntentStore
 from aegis.runtime.recorder import SessionRecorder
+from aegis.world_model.terrain import TerrainGrid
 from aegis.runtime.evaluation import (
     MetricsCollector,
     SimulationMetrics,
@@ -246,6 +247,14 @@ class SimulationRunner:
         self._assessments: dict[str, object] = {}
 
         self.config = config or load_default_config()
+
+        # terrain is optional: without a survey there is nothing to mask
+        self.terrain = (
+            TerrainGrid.from_file(self.config.terrain.path)
+            if self.config.terrain is not None
+            else None
+        )
+        self.blocked_by_terrain = 0
         self._period = 1.0 / self.config.fusion_rate_hz
 
         self.components = build_system(self.config)
@@ -448,6 +457,33 @@ class SimulationRunner:
                 )
                 break
 
+    def _visible(self, detections: list) -> list:
+        """Drop detections the terrain hides from the sensor that saw them."""
+
+        if self.terrain is None:
+            return detections
+
+        visible = []
+
+        for detection in detections:
+            sensor = self.components.sensor_configs.get(
+                detection.sensor_id
+            )
+
+            if sensor is None:
+                visible.append(detection)
+                continue
+
+            if self.terrain.line_of_sight(
+                sensor.position,
+                (detection.x, detection.y, detection.z),
+            ):
+                visible.append(detection)
+            else:
+                self.blocked_by_terrain += 1
+
+        return visible
+
     def _on_fusion(
         self,
         detections: list,
@@ -457,6 +493,9 @@ class SimulationRunner:
         """Attach simulated beacons, then run the fusion cycle."""
 
         self._attach_beacons(detections)
+
+        if self.terrain is not None:
+            detections = self._visible(detections)
 
         if self.recorder is not None:
             for detection in detections:

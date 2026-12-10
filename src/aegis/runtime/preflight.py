@@ -119,6 +119,7 @@ def run_preflight(
     checks.append(_sensors(config, base))
     checks.append(_stereo(config))
     checks.append(_localisation(config))
+    checks.append(_terrain(config, base))
     checks.append(_vehicles(config))
     checks.append(_containment(config))
     checks.append(_governance(config))
@@ -251,6 +252,31 @@ def _localisation(config: SystemConfig) -> Check:
         True,
         "no sensor can produce a 3D position: a bearing alone is "
         "not a track (add a second camera or a radar)",
+    )
+
+
+def _terrain(config: SystemConfig, root: Path) -> Check:
+    """A site that names terrain must be able to read it."""
+
+    if config.terrain is None:
+        return Check("terrain", True, True, "no terrain configured")
+
+    path = root / config.terrain.path
+
+    if not path.is_file():
+        return Check(
+            "terrain",
+            False,
+            True,
+            f"terrain file not found: {config.terrain.path}",
+        )
+
+    return Check(
+        "terrain",
+        True,
+        True,
+        f"{config.terrain.path} "
+        f"(margin {config.terrain.safety_margin_m:.0f} m)",
     )
 
 
