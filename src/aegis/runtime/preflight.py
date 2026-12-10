@@ -117,6 +117,8 @@ def run_preflight(
     checks: list[Check] = []
 
     checks.append(_sensors(config, base))
+    checks.append(_stereo(config))
+    checks.append(_localisation(config))
     checks.append(_vehicles(config))
     checks.append(_containment(config))
     checks.append(_governance(config))
@@ -173,6 +175,82 @@ def _sensors(config: SystemConfig, root: Path) -> Check:
         True,
         True,
         f"{len(config.sensors)} configured",
+    )
+
+
+RANGING_ADAPTERS = frozenset(
+    {"radar_feed", "udp_radar", "simulated_radar", "stereo_camera"}
+)
+RADAR_ADAPTERS = frozenset(
+    {"radar_feed", "udp_radar", "simulated_radar"}
+)
+
+
+def _stereo(config: SystemConfig) -> Check:
+    """A stereo pair without two usable calibrations localises nothing."""
+
+    broken = []
+    found = False
+
+    for sensor in config.sensors:
+        if sensor.adapter != "stereo_camera":
+            continue
+
+        found = True
+
+        for name in ("left", "right"):
+            calibration = sensor.params.get(name)
+
+            if not isinstance(calibration, dict):
+                broken.append(f"{sensor.sensor_id}.{name} (missing)")
+                continue
+
+            try:
+                fx = float(calibration["fx_px"])
+                fy = float(calibration["fy_px"])
+                float(calibration["cx_px"])
+                float(calibration["cy_px"])
+
+            except (KeyError, TypeError, ValueError):
+                broken.append(f"{sensor.sensor_id}.{name} (intrinsics)")
+                continue
+
+            if fx <= 0.0 or fy <= 0.0:
+                broken.append(f"{sensor.sensor_id}.{name} (focal <= 0)")
+
+    if broken:
+        return Check(
+            "stereo",
+            False,
+            True,
+            "invalid calibration: " + ", ".join(broken),
+        )
+
+    return Check(
+        "stereo",
+        True,
+        True,
+        "stereo pair calibrated" if found else "no stereo cameras",
+    )
+
+
+def _localisation(config: SystemConfig) -> Check:
+    """A bearing is not a position: something must produce a 3D fix."""
+
+    if any(
+        sensor.adapter in RANGING_ADAPTERS
+        for sensor in config.sensors
+    ):
+        return Check(
+            "localisation", True, True, "a ranging source is present"
+        )
+
+    return Check(
+        "localisation",
+        False,
+        True,
+        "no sensor can produce a 3D position: a bearing alone is "
+        "not a track (add a second camera or a radar)",
     )
 
 
@@ -293,6 +371,25 @@ def _advisories(
                 "simulated: " + ", ".join(simulated)
                 if simulated
                 else "every vehicle is a real adapter"
+            ),
+        )
+    )
+
+    has_radar = any(
+        sensor.adapter in RADAR_ADAPTERS
+        for sensor in config.sensors
+    )
+
+    checks.append(
+        Check(
+            "sensor_mix",
+            has_radar,
+            False,
+            (
+                "radar present"
+                if has_radar
+                else "camera-only: range comes from triangulation, so "
+                "accuracy falls off with distance"
             ),
         )
     )
