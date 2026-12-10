@@ -192,6 +192,46 @@ def create_console_router(
             lambda: service.deny(engagement_id)
         )
 
+    @router.post(
+        "/tracks/{track_id}/investigate", dependencies=authorized
+    )
+    def investigate_track(
+        track_id: str,
+        drone_id: str | None = None,
+        operator: str = "",
+    ) -> dict[str, Any]:
+        return _command(
+            lambda: service.investigate(track_id, drone_id, operator)
+        )
+
+    @router.post("/tracks/{track_id}/lock", dependencies=authorized)
+    def lock_track(
+        track_id: str, operator: str = ""
+    ) -> dict[str, Any]:
+        return _command(lambda: service.lock(track_id, operator))
+
+    @router.post("/tracks/{track_id}/unlock", dependencies=authorized)
+    def unlock_track(
+        track_id: str, operator: str = ""
+    ) -> dict[str, Any]:
+        return _command(lambda: service.unlock(track_id, operator))
+
+    @router.post("/tracks/{track_id}/engage", dependencies=authorized)
+    def engage_track(
+        track_id: str,
+        drone_id: str | None = None,
+        operator: str = "",
+    ) -> dict[str, Any]:
+        return _command(
+            lambda: service.engage(track_id, drone_id, operator)
+        )
+
+    @router.post("/tracks/{track_id}/clear", dependencies=authorized)
+    def clear_track(
+        track_id: str, operator: str = ""
+    ) -> dict[str, Any]:
+        return _command(lambda: service.clear(track_id, operator))
+
     @router.post("/emergency-stop", dependencies=authorized)
     async def emergency_stop() -> dict[str, Any]:
         service = service_factory()

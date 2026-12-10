@@ -36,6 +36,7 @@ from aegis.runtime.config import (
     load_default_config,
 )
 from aegis.runtime.degradation import DegradationPolicy
+from aegis.runtime.operator import OperatorIntentStore
 from aegis.runtime.recorder import SessionRecorder
 from aegis.runtime.evaluation import (
     MetricsCollector,
@@ -260,6 +261,17 @@ class SimulationRunner:
         )
 
         self._configure_engagement_policy()
+
+        # operator intent outranks automatic tasking, but only for the
+        # track and drone a person named
+        self.operator_intents = OperatorIntentStore(
+            self.components.fleet,
+            self.components.engagements,
+            self.engagement_callback._roe,
+            self.components.selector,
+            authority=self.components.authority,
+            degradation=self.degradation,
+        )
 
         self.metrics = MetricsCollector(
             scenario=self.scenario,
@@ -592,6 +604,10 @@ class SimulationRunner:
 
         track_table = self.components.track_manager.tracks
         authority = self.components.authority
+
+        # operator intent is applied before the controllers read tasks,
+        # so a human decision this cycle outranks automatic tasking
+        self.operator_intents.apply(track_table)
 
         for drone_id, drone in self.components.drones.items():
             if drone.role is not DroneRole.SENTINEL:

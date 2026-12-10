@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import time
 import uuid
 from collections.abc import Callable
@@ -58,6 +59,15 @@ class NoActiveSession(ServiceError):
 
 class UnknownEngagement(ServiceError):
     """Raised when an engagement id is not known."""
+
+
+class OperatorCommandRejected(ServiceError):
+    """An operator command was refused; nothing changed."""
+
+    def __init__(self, reason: str, detail: dict | None = None):
+        self.reason = reason
+        self.detail = detail or {}
+        super().__init__(reason)
 
 
 class AegisService:
@@ -416,6 +426,9 @@ class AegisService:
                         "vz": round(track.vz, 1),
                     },
                     "observations": track.observation_count,
+                    "locked_by": runner.operator_intents.locked_by(
+                        track.track_id
+                    ),
                     "sensors": sorted(track.contributing_sensors),
                     "engagement_state": (
                         None
@@ -468,6 +481,10 @@ class AegisService:
         return {
             "state": self._state,
             "session_id": self._session_id,
+            "operator_name": (
+                os.environ.get("AEGIS_OPERATOR_NAME") or None
+            ),
+            "intents": runner.operator_intents.intents(),
             "scenario": runner.scenario.name,
             "mode": runner.mode,
             "operator": runner.operator,
@@ -587,6 +604,88 @@ class AegisService:
             event=decision,
             detail=f"{engagement_id} {decision} by {operator}",
         )
+
+    # ------------------------------------------------------------------
+    # operator intent
+    # ------------------------------------------------------------------
+
+    def investigate(
+        self, track_id: str, drone_id: str | None = None, operator: str = ""
+    ) -> dict[str, Any]:
+        """Send a sentinel to look at a track."""
+
+        return self._operator(
+            "investigate", track_id, drone_id=drone_id, operator=operator
+        )
+
+    def lock(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        """Declare a track hostile as an operator decision."""
+
+        return self._operator("lock", track_id, operator=operator)
+
+    def unlock(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        return self._operator("unlock", track_id, operator=operator)
+
+    def engage(
+        self, track_id: str, drone_id: str | None = None, operator: str = ""
+    ) -> dict[str, Any]:
+        """Send an interceptor after a locked track."""
+
+        return self._operator(
+            "engage", track_id, drone_id=drone_id, operator=operator
+        )
+
+    def clear(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        return self._operator("clear", track_id, operator=operator)
+
+    def _operator(
+        self,
+        kind: str,
+        track_id: str,
+        *,
+        drone_id: str | None = None,
+        operator: str = "",
+    ) -> dict[str, Any]:
+        from aegis.runtime.operator import CommandKind, OperatorCommand
+
+        runner = self._require_runner()
+
+        outcome = runner.operator_intents.command(
+            OperatorCommand(
+                kind=CommandKind(kind),
+                track_id=track_id,
+                operator=operator,
+                drone_id=drone_id,
+                created_at_utc=time.time(),
+            ),
+            runner.components.track_manager.tracks,
+        )
+
+        if not outcome.accepted:
+            logger.warning(
+                "operator command %s on %s refused: %s",
+                kind,
+                track_id,
+                outcome.reason,
+            )
+            raise OperatorCommandRejected(
+                outcome.reason, outcome.detail
+            )
+
+        if self._session_id is not None:
+            self.repository.record_track_event(
+                session_id=self._session_id,
+                track_id=track_id,
+                event=kind,
+                detail=f"{kind} by {operator}",
+            )
+
+        return {
+            "track_id": track_id,
+            "command": kind,
+            "operator": operator,
+            **outcome.detail,
+        }
 
     async def emergency_stop(self) -> dict[str, Any]:
         """Abort every engagement and stop the runtime."""
