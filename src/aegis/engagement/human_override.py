@@ -64,12 +64,16 @@ class HumanOverride:
         self._pending[engagement_id] = pending
         return pending
 
-    def approve(self, engagement_id: str) -> None:
+    def approve(
+        self, engagement_id: str, operator: str = ""
+    ) -> None:
         """Operator approves this engagement."""
-        self._engagements.approve(engagement_id)
+        self._engagements.approve(engagement_id, operator)
         self._pending.pop(engagement_id, None)
 
-    def deny(self, engagement_id: str) -> None:
+    def deny(
+        self, engagement_id: str, operator: str = ""
+    ) -> None:
         """Operator denies this engagement."""
         self._engagements.deny(engagement_id)
         self._pending.pop(engagement_id, None)

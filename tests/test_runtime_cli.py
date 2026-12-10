@@ -47,8 +47,19 @@ def test_scenario_registry_is_complete():
     for name in SCENARIO_NAMES:
         scenario = get_scenario(name)
         assert scenario.name == name
-        assert scenario.targets
         assert scenario.duration_s > 0
+
+        # "live" is the exception: it has no scripted targets, because
+        # the sensor adapters supply every detection
+        if name != "live":
+            assert scenario.targets
+
+
+def test_the_live_scenario_has_no_scripted_targets():
+    scenario = get_scenario("live")
+
+    assert scenario.targets == []
+    assert scenario.duration_s > 0
 
 
 def test_target_advances_along_its_velocity():

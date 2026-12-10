@@ -39,7 +39,22 @@ from aegis.sensors.ground.acoustic import SimulatedAcousticArray
 from aegis.sensors.ground.camera import SimulatedGroundCamera
 from aegis.sensors.ground.radar import SimulatedGroundRadar
 from aegis.sensors.ground.rf_monitor import SimulatedGroundRFMonitor
+from aegis.sensors.radar_feed import (
+    DEFAULT_PROJECTED_COVARIANCE,
+    DEFAULT_SENSOR_VARIANCE,
+    IDENTITY_3,
+    RadarFeedAdapter,
+)
 from aegis.sensors.replay import ReplayAdapter
+from aegis.sensors.stereo_camera import (
+    CameraCalibration,
+    StereoCameraAdapter,
+)
+from aegis.sensors.udp_radar import (
+    DEFAULT_PROJECTED_COVARIANCE as UDP_PROJECTED_COVARIANCE,
+    DEFAULT_SENSOR_VARIANCE as UDP_SENSOR_VARIANCE,
+    UdpRadarAdapter,
+)
 from aegis.threat.airspace import AirspaceMonitor
 from aegis.threat.scorer import ThreatScorer
 
@@ -202,6 +217,135 @@ def build_sensor(
             loop=bool(params.get("loop", False)),
         )
 
+    if spec.adapter == "radar_feed":
+        feed = params.get("path")
+
+        if not feed:
+            raise ValueError(
+                f"sensor {spec.sensor_id!r}: the radar_feed adapter "
+                "requires params.path"
+            )
+
+        rotation = params.get("rotation")
+        projected = params.get("projected_covariance")
+
+        return RadarFeedAdapter(
+            sensor_id=spec.sensor_id,
+            feed_path=Path(feed),
+            sensor_type=spec.sensor_type,
+            mount=spec.mount,
+            rotation=(
+                IDENTITY_3
+                if rotation is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in rotation
+                )
+            ),
+            translation_m=tuple(
+                float(value)
+                for value in params.get(
+                    "translation_m", (0.0, 0.0, 0.0)
+                )
+            ),
+            sensor_variance=tuple(
+                float(value)
+                for value in params.get(
+                    "sensor_variance", DEFAULT_SENSOR_VARIANCE
+                )
+            ),
+            projected_covariance=(
+                DEFAULT_PROJECTED_COVARIANCE
+                if projected is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in projected
+                )
+            ),
+            frame_id=str(params.get("frame_id", "enu:site")),
+            clock_domain=str(
+                params.get("clock_domain", "aegis:run")
+            ),
+            speed=float(params.get("speed", 1.0)),
+            loop=bool(params.get("loop", False)),
+            max_age_seconds=params.get("max_age_seconds", 2.0),
+        )
+
+    if spec.adapter == "udp_radar":
+        rotation = params.get("rotation")
+        projected = params.get("projected_covariance")
+
+        return UdpRadarAdapter(
+            sensor_id=spec.sensor_id,
+            host=str(params.get("host", "127.0.0.1")),
+            port=int(params.get("port", 14600)),
+            sensor_type=spec.sensor_type,
+            mount=spec.mount,
+            rotation=(
+                IDENTITY_3
+                if rotation is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in rotation
+                )
+            ),
+            translation_m=tuple(
+                float(value)
+                for value in params.get(
+                    "translation_m", (0.0, 0.0, 0.0)
+                )
+            ),
+            sensor_variance=tuple(
+                float(value)
+                for value in params.get(
+                    "sensor_variance", UDP_SENSOR_VARIANCE
+                )
+            ),
+            projected_covariance=(
+                UDP_PROJECTED_COVARIANCE
+                if projected is None
+                else tuple(
+                    tuple(float(value) for value in row)
+                    for row in projected
+                )
+            ),
+            frame_id=str(params.get("frame_id", "enu:site")),
+            clock_domain=str(
+                params.get("clock_domain", "aegis:run")
+            ),
+            max_age_seconds=params.get("max_age_seconds", 2.0),
+            max_range_m=float(params.get("max_range_m", 5000.0)),
+        )
+
+    if spec.adapter == "stereo_camera":
+        left = params.get("left")
+        right = params.get("right")
+
+        if not left or not right:
+            raise ValueError(
+                f"sensor {spec.sensor_id!r}: stereo_camera needs "
+                "params.left and params.right calibrations"
+            )
+
+        return StereoCameraAdapter(
+            sensor_id=spec.sensor_id,
+            left=_camera_calibration(left),
+            right=_camera_calibration(right),
+            left_endpoint=(
+                str(left.get("host", "127.0.0.1")),
+                int(left.get("port", 14700)),
+            ),
+            right_endpoint=(
+                str(right.get("host", "127.0.0.1")),
+                int(right.get("port", 14701)),
+            ),
+            pairing_tolerance_s=float(
+                params.get("pairing_tolerance_s", 0.25)
+            ),
+            max_range_m=float(params.get("max_range_m", 3000.0)),
+            min_angle_deg=float(params.get("min_angle_deg", 5.0)),
+        )
+
     raise ValueError(
         f"sensor {spec.sensor_id!r}: unsupported adapter "
         f"{spec.adapter!r}"
@@ -243,6 +387,14 @@ def build_drone(
             ),
             heartbeat_timeout_s=float(
                 spec.params.get("heartbeat_timeout_s", 3.0)
+            ),
+            minimum_gps_fix=int(
+                spec.params.get("minimum_gps_fix", 3)
+            ),
+            max_plausible_speed_mps=float(
+                spec.params.get(
+                    "max_plausible_speed_mps", 60.0
+                )
             ),
         )
 
@@ -390,4 +542,34 @@ def build_system(config: SystemConfig) -> SystemComponents:
         engagements=EngagementManager(fleet),
         assigner=TaskAssigner(fleet, authority),
         selector=CountermeasureSelector(),
+    )
+
+def _camera_calibration(raw) -> CameraCalibration:
+    """Build one camera calibration from a JSON object."""
+
+    rotation = raw.get("rotation")
+
+    return CameraCalibration(
+        sensor_id=str(raw.get("sensor_id", "camera")),
+        fx_px=float(raw["fx_px"]),
+        fy_px=float(raw["fy_px"]),
+        cx_px=float(raw["cx_px"]),
+        cy_px=float(raw["cy_px"]),
+        rotation_optical_to_enu=(
+            (
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
+            )
+            if rotation is None
+            else tuple(
+                tuple(float(value) for value in row)
+                for row in rotation
+            )
+        ),
+        translation_m=tuple(
+            float(value)
+            for value in raw.get("translation_m", (0.0, 0.0, 0.0))
+        ),
+        sigma_rad=float(raw.get("sigma_rad", 0.003)),
     )

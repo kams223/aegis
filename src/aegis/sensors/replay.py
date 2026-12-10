@@ -39,6 +39,14 @@ class ReplayRecord:
     label: str = "unknown"
     confidence: float = 0.5
     covariance_m2: tuple[float, float, float] | None = None
+    covariance_3x3: (
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+        ]
+        | None
+    ) = None
     sensor_id: str | None = None
 
 
@@ -81,6 +89,13 @@ def load_recording(path: Path) -> list[ReplayRecord]:
                     "be a JSON object"
                 )
 
+            # A session capture interleaves events with detections; only
+            # the detections matter here.
+            kind = payload.get("type")
+
+            if kind is not None and kind != "detection":
+                continue
+
             missing = [
                 field
                 for field in REQUIRED_FIELDS
@@ -109,6 +124,27 @@ def load_recording(path: Path) -> list[ReplayRecord]:
                     float(value) for value in covariance
                 )
 
+            matrix = payload.get("covariance_3x3")
+
+            if matrix is not None:
+                if (
+                    not isinstance(matrix, list)
+                    or len(matrix) != 3
+                    or any(
+                        not isinstance(row, list) or len(row) != 3
+                        for row in matrix
+                    )
+                ):
+                    raise ValueError(
+                        f"{recording_path}:{line_number}: "
+                        "covariance_3x3 must be a 3x3 matrix"
+                    )
+
+                matrix = tuple(
+                    tuple(float(value) for value in row)
+                    for row in matrix
+                )
+
             records.append(
                 ReplayRecord(
                     timestamp_utc=float(payload["timestamp_utc"]),
@@ -120,6 +156,7 @@ def load_recording(path: Path) -> list[ReplayRecord]:
                         payload.get("confidence", 0.5)
                     ),
                     covariance_m2=covariance,
+                    covariance_3x3=matrix,
                     sensor_id=payload.get("sensor_id"),
                 )
             )
@@ -214,6 +251,7 @@ class ReplayAdapter(SensorAdapter):
             y=record.y,
             z=record.z,
             covariance_m2=record.covariance_m2,
+            covariance_3x3=record.covariance_3x3,
             metadata={
                 "replay": True,
                 "recorded_timestamp_utc": record.timestamp_utc,

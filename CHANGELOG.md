@@ -6,6 +6,65 @@ All notable changes to Aegis are documented in this file.
 
 ### Added
 
+- Live radar sensor (`sensors/udp_radar.py`): binds a UDP socket and
+  admits every polar measurement that arrives, so a demo or a real radar
+  can stream instead of replaying a file. Non-blocking drain per poll;
+  malformed records are counted, not fatal.
+- Gazebo demo harness (`tools/demo/`): a radar bridge that turns PX4
+  vehicle positions into polar measurements, a script that flies two
+  intruders toward the site, `configs/demo.json`, and a runbook mapping
+  four PX4 instances to two Aegis vehicles and two intruders.
+- `live` scenario: no scripted targets, for running against a real or
+  simulated world where the sensor adapters supply the picture.
+- `runtime/feed.py` and `tools/make_feed.py`: generate a noisy polar
+  radar feed from a scenario's ground truth, so the strict ingest path
+  can be exercised in a live simulation instead of only in unit tests.
+- `tests/test_simulation_ingest.py`: an end-to-end run where a raw feed
+  drives admission, geometry, fusion, designation, and engagement, with
+  the capture replayed afterwards. It also documents a real operational
+  trap: with one sensor, the default degradation thresholds keep the
+  system in `REDUCED` and block designation until the configuration says
+  how many sensors that site actually has.
+- Camera contributions (`runtime/bearing.py`): an angular gate that
+  confirms a track from a bearing, and `ray_aligned_covariance` for the
+  cross-range accuracy a camera adds once a range exists.
+  `TrackManager.confirm_observation` records the contributing sensor
+  without touching the state estimate, so bearing-only evidence never
+  double-counts the ranging sensor.
+- Raw radar feed adapter (`sensors/radar_feed.py`): reads an NDJSON feed
+  of polar measurements and pushes each through `RadarIngest`, so
+  admission, the declared covariance, and the rigid transform run on
+  data rather than in a test. It is the missing producer for the strict
+  path and the template a hardware radar driver should copy. Outcomes
+  are counted per status instead of being silently dropped.
+- Session capture (`runtime/recorder.py`): `--record PATH` writes every
+  detection in the replay adapter's own shape, with full 3×3 covariance,
+  interleaved with decision events (designation, failsafe, session
+  boundaries). Lines are flushed as written, and a recording failure
+  disables recording instead of interrupting the flight.
+- The replay loader skips non-detection lines and reads
+  `covariance_3x3`, so a recorded session replays through the same path
+  a hardware driver would use.
+- `configs/site.example.json` and `configs/README.md`: a field
+  configuration template that passes preflight, with the differences
+  between the simulator, SITL, and site configurations spelled out.
+- `tests/test_recorder.py`: 7 tests, including an end-to-end capture of
+  a real simulation run replayed back through the adapter.
+- Deployment preflight (`runtime/preflight.py`): blocking checks for
+  sensors, available recordings, vehicles, the containment volume, and
+  engagement governance; advisory checks for simulated vehicles,
+  impossible degradation thresholds, an unset console token, and a
+  missing authorising zone. `--preflight` prints the report and exits
+  non-zero on a blocking failure, so it can gate a launch script.
+- `tests/test_preflight.py`: 14 tests, including the two shipped
+  configurations (SITL passes, the simulator config is refused for
+  having no containment volume).
+- Behaviour tests for the SITL findings in the MAVLink adapter: 1 Hz GCS
+  heartbeat, `GLOBAL_POSITION_INT` AMSL, `NAV_TAKEOFF` targeting AMSL
+  plus relative altitude with NaN lat/lon, draining inbound traffic
+  before a setpoint, and `connect()` polling for a heartbeat. The
+  transport tests inject the pymavlink connection, so pymavlink is still
+  not required.
 - Evidence ingest bridge (`runtime/ingest.py`): radar polar detections
   now cross from the strict SF-1 admission and geometry contracts into
   the operational tracker. `RadarIngest` builds the observation and

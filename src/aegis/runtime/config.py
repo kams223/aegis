@@ -23,6 +23,7 @@ from aegis.core.types import Capability, IffStatus
 from aegis.engagement.roe import ROEConfig
 from aegis.runtime.degradation import DegradationThresholds
 from aegis.threat.airspace import AirspaceZone, ZoneType
+from aegis.world_model.terrain import TerrainConfig
 
 
 DEFAULT_RUNTIME_CONFIG_PATH = Path("configs/runtime.json")
@@ -35,6 +36,9 @@ SENSOR_ADAPTERS = (
     "simulated_acoustic",
     "simulated_rf",
     "replay",
+    "radar_feed",
+    "udp_radar",
+    "stereo_camera",
 )
 
 DRONE_ADAPTERS = ("aegis_native", "mavlink")
@@ -203,6 +207,7 @@ class SystemConfig:
     degradation: DegradationThresholds = field(
         default_factory=DegradationThresholds
     )
+    terrain: TerrainConfig | None = None
     fusion: FusionConfig = field(default_factory=FusionConfig)
     controllers: ControllerConfig = field(
         default_factory=ControllerConfig
@@ -310,6 +315,7 @@ class SystemConfig:
             degradation=_parse_degradation(
                 _section(raw, "degradation", "<root>")
             ),
+            terrain=_parse_terrain(raw.get("terrain")),
             fusion=_parse_fusion(
                 _section(raw, "fusion", "<root>")
             ),
@@ -802,6 +808,31 @@ def _parse_engagement(raw: dict[str, Any]) -> ROEConfig:
             "engagement.allow_kinetic_autonomous",
         ),
     )
+
+
+def _parse_terrain(raw: Any) -> TerrainConfig | None:
+    """Parse the optional terrain block."""
+
+    if raw is None:
+        return None
+
+    if not isinstance(raw, dict):
+        _fail("terrain", "must be an object")
+
+    path = raw.get("path")
+
+    if not isinstance(path, str) or not path.strip():
+        _fail("terrain.path", "must be a non-empty string")
+
+    margin = _number(
+        raw.get("safety_margin_m", 30.0),
+        "terrain.safety_margin_m",
+    )
+
+    if margin < 0.0:
+        _fail("terrain.safety_margin_m", "must be zero or more")
+
+    return TerrainConfig(path=path, safety_margin_m=margin)
 
 
 def _parse_degradation(

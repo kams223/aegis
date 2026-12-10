@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
+import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -57,6 +59,15 @@ class NoActiveSession(ServiceError):
 
 class UnknownEngagement(ServiceError):
     """Raised when an engagement id is not known."""
+
+
+class OperatorCommandRejected(ServiceError):
+    """An operator command was refused; nothing changed."""
+
+    def __init__(self, reason: str, detail: dict | None = None):
+        self.reason = reason
+        self.detail = detail or {}
+        super().__init__(reason)
 
 
 class AegisService:
@@ -389,6 +400,8 @@ class AegisService:
                 "fleet": [],
                 "engagements": [],
                 "metrics": None,
+                "pending_approvals": 0,
+                "pending": [],
             }
 
         tracks = []
@@ -413,6 +426,9 @@ class AegisService:
                         "vz": round(track.vz, 1),
                     },
                     "observations": track.observation_count,
+                    "locked_by": runner.operator_intents.locked_by(
+                        track.track_id
+                    ),
                     "sensors": sorted(track.contributing_sensors),
                     "engagement_state": (
                         None
@@ -465,6 +481,10 @@ class AegisService:
         return {
             "state": self._state,
             "session_id": self._session_id,
+            "operator_name": (
+                os.environ.get("AEGIS_OPERATOR_NAME") or None
+            ),
+            "intents": runner.operator_intents.intents(),
             "scenario": runner.scenario.name,
             "mode": runner.mode,
             "operator": runner.operator,
@@ -486,6 +506,20 @@ class AegisService:
             "pending_approvals": len(
                 runner.operator_console.get_pending()
             ),
+            "pending": [
+                {
+                    "engagement_id": pending.engagement_id,
+                    "track_id": pending.track_id,
+                    "interceptor_id": pending.interceptor_id,
+                    "seconds_remaining": max(
+                        0.0,
+                        round(
+                            pending.timeout_at_utc - time.time(), 1
+                        ),
+                    ),
+                }
+                for pending in runner.operator_console.get_pending()
+            ],
         }
 
     # ------------------------------------------------------------------
@@ -498,7 +532,9 @@ class AegisService:
 
         return self._runner
 
-    def approve(self, engagement_id: str) -> dict[str, Any]:
+    def approve(
+        self, engagement_id: str, operator: str = "console"
+    ) -> dict[str, Any]:
         runner = self._require_runner()
 
         if runner.components.engagements.get(engagement_id) is None:
@@ -506,10 +542,13 @@ class AegisService:
                 f"unknown engagement {engagement_id!r}"
             )
 
-        runner.operator_console.approve(engagement_id)
+        runner.operator_console.approve(engagement_id, operator)
+        self._record_decision(engagement_id, "approved", operator)
 
         logger.warning(
-            "operator approved engagement %s", engagement_id
+            "operator %s approved engagement %s",
+            operator,
+            engagement_id,
         )
 
         return {
@@ -517,7 +556,9 @@ class AegisService:
             "state": "approved",
         }
 
-    def deny(self, engagement_id: str) -> dict[str, Any]:
+    def deny(
+        self, engagement_id: str, operator: str = "console"
+    ) -> dict[str, Any]:
         runner = self._require_runner()
 
         if runner.components.engagements.get(engagement_id) is None:
@@ -526,14 +567,124 @@ class AegisService:
             )
 
         runner.operator_console.deny(engagement_id)
+        self._record_decision(engagement_id, "denied", operator)
 
         logger.warning(
-            "operator denied engagement %s", engagement_id
+            "operator %s denied engagement %s",
+            operator,
+            engagement_id,
         )
 
         return {
             "engagement_id": engagement_id,
             "state": "aborted",
+        }
+
+    def _record_decision(
+        self, engagement_id: str, decision: str, operator: str
+    ) -> None:
+        """Write who decided what, into the session's audit trail.
+
+        An approval that cannot be attributed to a named person is not a
+        human-in-the-loop decision, it is an anonymous one.
+        """
+
+        if self._session_id is None or self._runner is None:
+            return
+
+        record = self._runner.components.engagements.get(
+            engagement_id
+        )
+
+        self.repository.record_track_event(
+            session_id=self._session_id,
+            track_id=(
+                record.track_id if record is not None else "unknown"
+            ),
+            event=decision,
+            detail=f"{engagement_id} {decision} by {operator}",
+        )
+
+    # ------------------------------------------------------------------
+    # operator intent
+    # ------------------------------------------------------------------
+
+    def investigate(
+        self, track_id: str, drone_id: str | None = None, operator: str = ""
+    ) -> dict[str, Any]:
+        """Send a sentinel to look at a track."""
+
+        return self._operator(
+            "investigate", track_id, drone_id=drone_id, operator=operator
+        )
+
+    def lock(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        """Declare a track hostile as an operator decision."""
+
+        return self._operator("lock", track_id, operator=operator)
+
+    def unlock(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        return self._operator("unlock", track_id, operator=operator)
+
+    def engage(
+        self, track_id: str, drone_id: str | None = None, operator: str = ""
+    ) -> dict[str, Any]:
+        """Send an interceptor after a locked track."""
+
+        return self._operator(
+            "engage", track_id, drone_id=drone_id, operator=operator
+        )
+
+    def clear(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        return self._operator("clear", track_id, operator=operator)
+
+    def _operator(
+        self,
+        kind: str,
+        track_id: str,
+        *,
+        drone_id: str | None = None,
+        operator: str = "",
+    ) -> dict[str, Any]:
+        from aegis.runtime.operator import CommandKind, OperatorCommand
+
+        runner = self._require_runner()
+
+        outcome = runner.operator_intents.command(
+            OperatorCommand(
+                kind=CommandKind(kind),
+                track_id=track_id,
+                operator=operator,
+                drone_id=drone_id,
+                created_at_utc=time.time(),
+            ),
+            runner.components.track_manager.tracks,
+        )
+
+        if not outcome.accepted:
+            logger.warning(
+                "operator command %s on %s refused: %s",
+                kind,
+                track_id,
+                outcome.reason,
+            )
+            raise OperatorCommandRejected(
+                outcome.reason, outcome.detail
+            )
+
+        if self._session_id is not None:
+            self.repository.record_track_event(
+                session_id=self._session_id,
+                track_id=track_id,
+                event=kind,
+                detail=f"{kind} by {operator}",
+            )
+
+        return {
+            "track_id": track_id,
+            "command": kind,
+            "operator": operator,
+            **outcome.detail,
         }
 
     async def emergency_stop(self) -> dict[str, Any]:

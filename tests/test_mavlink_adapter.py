@@ -6,6 +6,11 @@ authority interaction testable in CI while the real transport stays
 behind :class:`PyMavlinkLink`.
 """
 
+import asyncio
+import math
+from contextlib import contextmanager
+from pathlib import Path
+
 import pytest
 
 from aegis.core.types import (
@@ -13,6 +18,7 @@ from aegis.core.types import (
     CountermeasureType,
     DroneRole,
 )
+from aegis.fleet.adapters import mavlink as mavlink_module
 from aegis.fleet.adapters.mavlink import (
     MAV_CMD_COMPONENT_ARM_DISARM,
     MAV_CMD_DO_CHANGE_SPEED,
@@ -22,6 +28,7 @@ from aegis.fleet.adapters.mavlink import (
     MAV_CMD_NAV_TAKEOFF,
     MAVLinkDrone,
     MavlinkTelemetry,
+    PyMavlinkLink,
     enu_to_ned,
     ned_to_enu,
 )
@@ -42,7 +49,7 @@ class FakeLink:
         self.setpoints: list[dict] = []
         self.closed = False
         self.state = telemetry or MavlinkTelemetry(
-            heartbeat_age_s=0.1
+            heartbeat_age_s=0.1, gps_fix=3
         )
 
     def command_long(self, command, params):
@@ -336,3 +343,378 @@ async def test_authority_guard_gates_mavlink_commands():
     await guarded.goto(0.0, 0.0, 50.0, 5.0)
 
     assert len(fake.setpoints) == 1
+
+
+# ---------------------------------------------------------------------------
+# transport internals
+#
+# pymavlink is still not imported here. PyMavlinkLink.__init__ is bypassed
+# and the connection it builds is injected, which keeps the decode table,
+# the GCS heartbeat and the setpoint encoding testable without a simulator.
+# ---------------------------------------------------------------------------
+
+
+class FakeMavlinkNamespace:
+    MAV_TYPE_GCS = 6
+    MAV_AUTOPILOT_INVALID = 8
+    MAV_MODE_FLAG_SAFETY_ARMED = 128
+    MAV_FRAME_LOCAL_NED = 1
+
+
+class FakeMavutil:
+    mavlink = FakeMavlinkNamespace
+
+
+class FakeMessage:
+    def __init__(self, kind, **fields):
+        self.kind = kind
+        self.__dict__.update(fields)
+
+    def get_type(self):
+        return self.kind
+
+
+class FakeMav:
+    """The subset of a pymavlink connection that the link actually uses."""
+
+    def __init__(self, inbound=None):
+        self.inbound = list(inbound or [])
+        self.heartbeats = []
+        self.commands = []
+        self.setpoints = []
+        self.mav = self
+
+    def heartbeat_send(self, *args):
+        self.heartbeats.append(args)
+
+    def command_long_send(self, *args):
+        self.commands.append(args)
+
+    def set_position_target_local_ned_send(self, *args):
+        self.setpoints.append(args)
+
+    def recv_match(self, blocking=False):
+        if not self.inbound:
+            return None
+
+        return self.inbound.pop(0)
+
+    def close(self):
+        pass
+
+
+class FakeClock:
+    def __init__(self, now):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+
+@contextmanager
+def _patched_clock(now):
+    original = mavlink_module.time
+    clock = FakeClock(now)
+    mavlink_module.time = clock
+
+    try:
+        yield clock
+    finally:
+        mavlink_module.time = original
+
+
+def _link(inbound=None):
+    link = PyMavlinkLink.__new__(PyMavlinkLink)
+    link._mavutil = FakeMavutil
+    link._mav = FakeMav(inbound)
+    link._telemetry = MavlinkTelemetry()
+    link._last_heartbeat = None
+    link._last_sent_heartbeat = 0.0
+    link.target_system = 1
+    link.target_component = 1
+
+    return link
+
+
+def test_gcs_heartbeat_is_throttled_to_one_hertz():
+    link = _link()
+
+    with _patched_clock(100.0) as clock:
+        link.telemetry()
+        link.telemetry()
+
+        assert len(link._mav.heartbeats) == 1
+
+        clock.now = 100.9
+        link.telemetry()
+
+        assert len(link._mav.heartbeats) == 1
+
+        clock.now = 101.2
+        link.telemetry()
+
+        assert len(link._mav.heartbeats) == 2
+
+
+def test_gcs_heartbeat_identifies_itself_as_a_ground_station():
+    link = _link()
+
+    with _patched_clock(100.0):
+        link.telemetry()
+
+    kind, autopilot = link._mav.heartbeats[0][:2]
+
+    assert kind == FakeMavlinkNamespace.MAV_TYPE_GCS
+    assert autopilot == FakeMavlinkNamespace.MAV_AUTOPILOT_INVALID
+
+
+def test_heartbeat_records_the_armed_flag():
+    link = _link([FakeMessage("HEARTBEAT", base_mode=128)])
+    link._drain()
+
+    assert link._telemetry.armed is True
+
+    link = _link([FakeMessage("HEARTBEAT", base_mode=0)])
+    link._drain()
+
+    assert link._telemetry.armed is False
+
+
+def test_global_position_int_supplies_amsl_altitude():
+    # GLOBAL_POSITION_INT.alt is millimetres above mean sea level
+    link = _link([FakeMessage("GLOBAL_POSITION_INT", alt=488_123)])
+
+    link._drain()
+
+    assert link._telemetry.amsl_m == pytest.approx(488.123)
+
+
+def test_drain_applies_every_queued_message():
+    link = _link(
+        [
+            FakeMessage(
+                "LOCAL_POSITION_NED",
+                x=1.0,
+                y=2.0,
+                z=3.0,
+                vx=4.0,
+                vy=5.0,
+                vz=6.0,
+            ),
+            FakeMessage("GPS_RAW_INT", fix_type=3),
+            FakeMessage("SYS_STATUS", battery_remaining=77),
+        ]
+    )
+
+    link._drain()
+
+    state = link._telemetry
+
+    assert (state.north_m, state.east_m, state.down_m) == (
+        1.0,
+        2.0,
+        3.0,
+    )
+    assert (state.vn_mps, state.ve_mps, state.vd_mps) == (
+        4.0,
+        5.0,
+        6.0,
+    )
+    assert state.gps_fix == 3
+    assert state.battery_pct == pytest.approx(77.0)
+
+
+def test_missing_battery_reading_is_ignored():
+    link = _link([FakeMessage("SYS_STATUS", battery_remaining=-1)])
+
+    link._drain()
+
+    assert link._telemetry.battery_pct == pytest.approx(100.0)
+
+
+def test_telemetry_reports_the_absence_of_a_heartbeat():
+    link = _link()
+
+    with _patched_clock(100.0):
+        state = link.telemetry()
+
+    assert state.heartbeat_age_s == pytest.approx(999.0)
+
+
+def test_setpoints_drain_inbound_traffic_first():
+    # PX4 floods the link; an undrained buffer wedges the setpoint stream
+    link = _link(
+        [
+            FakeMessage(
+                "LOCAL_POSITION_NED",
+                x=9.0,
+                y=0.0,
+                z=0.0,
+                vx=0.0,
+                vy=0.0,
+                vz=0.0,
+            )
+        ]
+    )
+
+    link.position_target_ned(1.0, 2.0, 3.0, 0.0, 0.0, 0.0, None)
+
+    assert link._telemetry.north_m == 9.0
+    assert link._mav.inbound == []
+    assert len(link._mav.setpoints) == 1
+
+
+def test_type_mask_selects_position_and_optional_yaw():
+    link = _link()
+
+    link.position_target_ned(1.0, 2.0, 3.0, 0.0, 0.0, 0.0, None)
+    link.position_target_ned(1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 90.0)
+
+    without_yaw, with_yaw = link._mav.setpoints
+
+    assert without_yaw[4] == 0b111111111000
+    assert with_yaw[4] == 0b101111111000
+    assert without_yaw[14] == 0.0
+    assert with_yaw[14] == pytest.approx(math.pi / 2)
+    assert with_yaw[3] == FakeMavlinkNamespace.MAV_FRAME_LOCAL_NED
+
+
+def test_command_long_pads_parameters_to_seven():
+    link = _link()
+
+    link.command_long(MAV_CMD_COMPONENT_ARM_DISARM, (1.0,))
+
+    sent = link._mav.commands[-1]
+
+    # target system, target component, command, confirmation, then p1..p7
+    assert len(sent) == 11
+    assert sent[4:] == (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# behaviours learned in SITL
+# ---------------------------------------------------------------------------
+
+
+async def test_takeoff_targets_amsl_plus_relative_altitude():
+    """NAV_TAKEOFF param 7 is an absolute altitude, so it must include AMSL."""
+
+    drone, fake = _drone()
+    fake.state.amsl_m = 488.0
+
+    await drone.connect()
+    await drone.takeoff(15.0)
+
+    command, params = fake.commands[-1]
+
+    assert command == MAV_CMD_NAV_TAKEOFF
+    assert params[6] == pytest.approx(503.0)
+
+    # PX4 rejects a NAV_TAKEOFF carrying a stale 0,0 lat/lon; NaN means
+    # "use the current position" and an unusable altitude field
+    assert math.isnan(params[3])
+    assert math.isnan(params[4])
+    assert math.isnan(params[5])
+
+
+class _PollingLink(FakeLink):
+    """Reports a stale heartbeat until the nth poll."""
+
+    def __init__(self, fresh_after):
+        super().__init__()
+        self.fresh_after = fresh_after
+        self.polls = 0
+
+    def telemetry(self):
+        self.polls += 1
+        self.state.heartbeat_age_s = (
+            999.0 if self.polls < self.fresh_after else 0.1
+        )
+
+        return self.state
+
+
+async def test_connect_polls_until_the_heartbeat_arrives():
+    link = _PollingLink(fresh_after=3)
+    drone, _ = _drone(link)
+
+    await drone.connect()
+
+    assert drone.is_connected is True
+    assert link.polls >= 3
+
+
+async def test_connect_gives_up_after_the_timeout():
+    link = _PollingLink(fresh_after=10_000)
+    drone, _ = _drone(link)
+    drone._heartbeat_timeout_s = 0.2
+
+    with pytest.raises(ConnectionError):
+        await drone.connect()
+
+    assert link.polls > 1
+
+
+async def test_telemetry_refuses_a_position_without_a_gps_fix():
+    """An unconverged estimator must not report a position."""
+
+    drone, fake = await _connected()
+
+    fake.state.gps_fix = 0
+
+    with pytest.raises(ConnectionError, match="position untrusted"):
+        await drone.get_telemetry()
+
+
+async def test_telemetry_refuses_an_impossible_jump():
+    drone, fake = await _connected()
+
+    await drone.get_telemetry()
+
+    await asyncio.sleep(0.06)
+    fake.state.north_m = 1_000_000.0
+
+    with pytest.raises(ConnectionError, match="position untrusted"):
+        await drone.get_telemetry()
+
+
+async def test_telemetry_accepts_a_plausible_move():
+    drone, fake = await _connected()
+
+    await drone.get_telemetry()
+
+    await asyncio.sleep(0.06)
+    fake.state.north_m = 1.0
+
+    telemetry = await drone.get_telemetry()
+
+    assert telemetry.y == pytest.approx(1.0)
+
+
+async def test_a_second_read_in_the_same_cycle_is_not_a_jump():
+    """Several callers poll telemetry per cycle; jitter is not teleporting."""
+
+    drone, fake = await _connected()
+
+    await drone.get_telemetry()
+    fake.state.north_m = 0.02
+
+    telemetry = await drone.get_telemetry()
+
+    assert telemetry.y == pytest.approx(0.02)
+
+
+def test_sitl_configuration_listens_on_udp_endpoints():
+    """PX4 SITL sends to Aegis, so the endpoints must bind rather than dial."""
+
+    from aegis.runtime.config import SystemConfig
+
+    config = SystemConfig.from_file(Path("configs/sitl.json"))
+
+    assert config.drones
+
+    for drone in config.drones:
+        assert drone.params["connection"].startswith("udpin:")

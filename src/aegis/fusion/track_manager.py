@@ -79,6 +79,30 @@ class TrackManager:
         self._missed_cycles[track_id] = 0
         return track_id
 
+    def confirm_observation(
+        self,
+        track_id: str,
+        sensor_id: str,
+        now_utc: float,
+    ) -> bool:
+        """Record a bearing-only sensor confirming this track.
+
+        Nothing about the state estimate changes: a bearing carries no
+        range, and using the track's own position as a measurement would
+        count the ranging sensor's evidence twice. What does change is
+        ``contributing_sensors``, which is the record that a camera, not
+        only the radar, saw this object.
+        """
+
+        track = self.tracks.get(track_id)
+
+        if track is None:
+            return False
+
+        track.contributing_sensors.add(sensor_id)
+
+        return True
+
     def update_track(
         self, track_id: str, detection: Detection3D
     ) -> None:

@@ -15,6 +15,8 @@ physical system attached.
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 import math
 from dataclasses import dataclass, field, replace
@@ -34,6 +36,9 @@ from aegis.runtime.config import (
     load_default_config,
 )
 from aegis.runtime.degradation import DegradationPolicy
+from aegis.runtime.operator import OperatorIntentStore
+from aegis.runtime.recorder import SessionRecorder
+from aegis.world_model.terrain import TerrainGrid
 from aegis.runtime.evaluation import (
     MetricsCollector,
     SimulationMetrics,
@@ -211,6 +216,7 @@ class SimulationRunner:
         operator: str = "none",
         designate: str = "none",
         config: SystemConfig | None = None,
+        recorder: SessionRecorder | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(
@@ -234,12 +240,21 @@ class SimulationRunner:
         self.mode = mode
         self.operator = operator
         self.designate = designate
+        self.recorder = recorder
 
         self._designated: set[str] = set()
         self._threat_levels: dict[str, str] = {}
         self._assessments: dict[str, object] = {}
 
         self.config = config or load_default_config()
+
+        # terrain is optional: without a survey there is nothing to mask
+        self.terrain = (
+            TerrainGrid.from_file(self.config.terrain.path)
+            if self.config.terrain is not None
+            else None
+        )
+        self.blocked_by_terrain = 0
         self._period = 1.0 / self.config.fusion_rate_hz
 
         self.components = build_system(self.config)
@@ -255,6 +270,17 @@ class SimulationRunner:
         )
 
         self._configure_engagement_policy()
+
+        # operator intent outranks automatic tasking, but only for the
+        # track and drone a person named
+        self.operator_intents = OperatorIntentStore(
+            self.components.fleet,
+            self.components.engagements,
+            self.engagement_callback._roe,
+            self.components.selector,
+            authority=self.components.authority,
+            degradation=self.degradation,
+        )
 
         self.metrics = MetricsCollector(
             scenario=self.scenario,
@@ -431,6 +457,33 @@ class SimulationRunner:
                 )
                 break
 
+    def _visible(self, detections: list) -> list:
+        """Drop detections the terrain hides from the sensor that saw them."""
+
+        if self.terrain is None:
+            return detections
+
+        visible = []
+
+        for detection in detections:
+            sensor = self.components.sensor_configs.get(
+                detection.sensor_id
+            )
+
+            if sensor is None:
+                visible.append(detection)
+                continue
+
+            if self.terrain.line_of_sight(
+                sensor.position,
+                (detection.x, detection.y, detection.z),
+            ):
+                visible.append(detection)
+            else:
+                self.blocked_by_terrain += 1
+
+        return visible
+
     def _on_fusion(
         self,
         detections: list,
@@ -440,6 +493,14 @@ class SimulationRunner:
         """Attach simulated beacons, then run the fusion cycle."""
 
         self._attach_beacons(detections)
+
+        if self.terrain is not None:
+            detections = self._visible(detections)
+
+        if self.recorder is not None:
+            for detection in detections:
+                self.recorder.record_detection(detection, now_utc)
+
         self.components.fusion.process_cycle(
             detections, now_utc
         )
@@ -503,6 +564,13 @@ class SimulationRunner:
         track.iff_status = IffStatus.HOSTILE
         self._designated.add(track.track_id)
 
+        if self.recorder is not None:
+            self.recorder.record_event(
+                "designation",
+                track_id=track.track_id,
+                threat=float(assessment.threat_score),
+            )
+
         logger.warning(
             "SIMULATED OPERATOR DESIGNATION: track %s declared hostile "
             "(non-cooperative contact inside protected airspace, "
@@ -560,6 +628,13 @@ class SimulationRunner:
                 self.components.engagements,
             )
 
+            if self.recorder is not None:
+                self.recorder.record_event(
+                    "failsafe",
+                    now_utc,
+                    decision=decision.to_dict(),
+                )
+
     async def _execute_fleet_tasks(self) -> None:
         """Dispatch every configured vehicle to its role's controller."""
 
@@ -568,6 +643,10 @@ class SimulationRunner:
 
         track_table = self.components.track_manager.tracks
         authority = self.components.authority
+
+        # operator intent is applied before the controllers read tasks,
+        # so a human decision this cycle outranks automatic tasking
+        self.operator_intents.apply(track_table)
 
         for drone_id, drone in self.components.drones.items():
             if drone.role is not DroneRole.SENTINEL:
@@ -715,12 +794,19 @@ class SimulationRunner:
         for drone_id, drone in self.components.drones.items():
             spec = self.components.drone_configs[drone_id]
 
+            await drone.connect()
+
             # starting a session is the act that grants Aegis control
             self.components.authority.grant(
                 drone_id, reason="session start"
             )
 
-            await drone.arm()
+            for _ in range(40):
+                await drone.arm()
+                if (await drone.get_telemetry()).is_armed:
+                    break
+                await asyncio.sleep(0.1)
+
             await drone.takeoff(
                 float(
                     spec.params.get("takeoff_altitude_m", 25.0)
@@ -733,6 +819,8 @@ class SimulationRunner:
         finally:
             await self.runtime.stop()
             self.components.authority.drop_all("session end")
+            for drone in self.components.drones.values():
+                await drone.disconnect()
 
         return self.build_report(duration)
 

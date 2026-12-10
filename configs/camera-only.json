@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "origin": {
+    "lat": 47.397742,
+    "lon": 8.545594,
+    "alt": 488.0
+  },
+  "rates": {
+    "fusion_rate_hz": 10.0,
+    "telemetry_rate_hz": 5.0,
+    "health_check_interval_s": 5.0,
+    "sensor_poll_timeout_s": 0.5
+  },
+  "fusion": {
+    "gate_threshold": 100.0,
+    "confirmation_count": 3,
+    "process_noise": 1.0,
+    "measurement_noise_m": 8.0,
+    "coast_cycles": 10,
+    "deletion_cycles": 30
+  },
+  "sensors": [
+    {
+      "sensor_id": "stereo_01",
+      "sensor_type": "camera",
+      "mount": "ground",
+      "adapter": "stereo_camera",
+      "position": [0.0, 0.0, 6.0],
+      "update_rate_hz": 10.0,
+      "params": {
+        "pairing_tolerance_s": 0.25,
+        "max_range_m": 2000.0,
+        "min_angle_deg": 5.0,
+        "left": {
+          "sensor_id": "camera_left",
+          "fx_px": 1200.0,
+          "fy_px": 1200.0,
+          "cx_px": 960.0,
+          "cy_px": 540.0,
+          "sigma_rad": 0.002,
+          "translation_m": [-200.0, 0.0, 6.0],
+          "port": 14700
+        },
+        "right": {
+          "sensor_id": "camera_right",
+          "fx_px": 1200.0,
+          "fy_px": 1200.0,
+          "cx_px": 960.0,
+          "cy_px": 540.0,
+          "sigma_rad": 0.002,
+          "translation_m": [200.0, 0.0, 6.0],
+          "port": 14701
+        }
+      }
+    }
+  ],
+  "fleet": [
+    {
+      "drone_id": "sentinel_01",
+      "asset_id": "S-001",
+      "role": "sentinel",
+      "adapter": "mavlink",
+      "capabilities": ["EO_CAMERA", "IR_CAMERA", "IFF_BEACON"],
+      "iff": {
+        "status": "friendly_aegis",
+        "secret": "camera-only-sentinel"
+      },
+      "params": {
+        "connection": "udpin:127.0.0.1:14540",
+        "source_system": 255,
+        "target_system": 1,
+        "target_component": 1,
+        "heartbeat_timeout_s": 5.0
+      }
+    },
+    {
+      "drone_id": "interceptor_01",
+      "asset_id": "I-001",
+      "role": "interceptor",
+      "adapter": "mavlink",
+      "capabilities": ["RF_JAMMER", "NET_LAUNCHER", "EO_CAMERA"],
+      "iff": {
+        "status": "friendly_aegis",
+        "secret": "camera-only-interceptor"
+      },
+      "params": {
+        "connection": "udpin:127.0.0.1:14541",
+        "source_system": 255,
+        "target_system": 2,
+        "target_component": 1,
+        "heartbeat_timeout_s": 5.0
+      }
+    }
+  ],
+  "operating_volume": {
+    "name": "camera_site",
+    "vertices": [
+      [-600.0, -600.0],
+      [600.0, -600.0],
+      [600.0, 600.0],
+      [-600.0, 600.0]
+    ],
+    "min_altitude_m": 0.0,
+    "max_altitude_m": 150.0
+  },
+  "geofences": [
+    {
+      "name": "protected",
+      "zone_type": "no_fly",
+      "vertices": [
+        [-400.0, -400.0],
+        [400.0, -400.0],
+        [400.0, 400.0],
+        [-400.0, 400.0]
+      ],
+      "min_altitude_m": 0.0,
+      "max_altitude_m": 200.0
+    }
+  ],
+  "engagement": {
+    "require_human_confirmation": true,
+    "human_response_timeout_s": 30.0,
+    "max_simultaneous_engagements": 2,
+    "engagement_zones_only": true,
+    "altitude_ceiling_kinetic_m": 150.0,
+    "auto_escalate_on_timeout": false,
+    "min_threat_for_engagement": 0.5,
+    "allow_kinetic_autonomous": false
+  },
+  "degradation": {
+    "minimum_sensors_for_engagement": 1,
+    "minimum_sensors_for_designation": 1,
+    "minimum_sensors_for_tasking": 1,
+    "sensor_grace_s": 5.0
+  },
+  "controllers": {
+    "interceptor_speed_mps": 12.0,
+    "engagement_range_m": 40.0
+  },
+  "console": {
+    "host": "127.0.0.1",
+    "port": 8000,
+    "token_env": "AEGIS_CONSOLE_TOKEN"
+  }
+}

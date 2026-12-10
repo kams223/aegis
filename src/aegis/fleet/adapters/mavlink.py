@@ -307,6 +307,8 @@ class MAVLinkDrone(DroneInterface):
         target_system: int = 1,
         target_component: int = 1,
         heartbeat_timeout_s: float = 3.0,
+        minimum_gps_fix: int = 3,
+        max_plausible_speed_mps: float = 60.0,
         link: MavlinkLink | None = None,
         link_factory: Callable[[], MavlinkLink] | None = None,
     ) -> None:
@@ -322,6 +324,10 @@ class MAVLinkDrone(DroneInterface):
         self._target_system = target_system
         self._target_component = target_component
         self._heartbeat_timeout_s = heartbeat_timeout_s
+        self._minimum_gps_fix = int(minimum_gps_fix)
+        self._max_plausible_speed_mps = float(
+            max_plausible_speed_mps
+        )
 
         self._link = link
         self._link_factory = link_factory
@@ -330,6 +336,11 @@ class MAVLinkDrone(DroneInterface):
         self._state = DroneState.IDLE
         self._target_id: str | None = None
         self._offboard = False
+
+        # baseline for the plausibility check: a local position is only
+        # meaningful once the estimator has converged
+        self._last_position: tuple[float, float, float] | None = None
+        self._last_position_utc = 0.0
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -363,6 +374,8 @@ class MAVLinkDrone(DroneInterface):
 
         self._connected = True
         self._state = DroneState.IDLE
+        self._last_position = None
+        self._last_position_utc = 0.0
 
         logger.info(
             "%s connected over MAVLink (%s)",
@@ -377,6 +390,8 @@ class MAVLinkDrone(DroneInterface):
 
         self._connected = False
         self._state = DroneState.DISARMED
+        self._last_position = None
+        self._last_position_utc = 0.0
 
     # ------------------------------------------------------------------
     # telemetry
@@ -391,6 +406,18 @@ class MAVLinkDrone(DroneInterface):
                 f"{self._drone_id}: heartbeat lost "
                 f"({state.heartbeat_age_s:.1f} s)"
             )
+
+        # A local position is only meaningful once the estimator has
+        # converged. Handing the failsafe a position from an unconverged
+        # EKF is how a vehicle "ends up" 14 km from where it is.
+        if state.gps_fix < self._minimum_gps_fix:
+            raise ConnectionError(
+                f"{self._drone_id}: position untrusted "
+                f"(gps fix {state.gps_fix} < "
+                f"{self._minimum_gps_fix})"
+            )
+
+        self._check_plausible(state)
 
         x, y, z = ned_to_enu(
             state.north_m, state.east_m, state.down_m
@@ -626,6 +653,40 @@ class MAVLinkDrone(DroneInterface):
         self._offboard = True
 
         logger.info("%s: offboard mode requested", self._drone_id)
+
+    def _check_plausible(self, state: MavlinkTelemetry) -> None:
+        """Refuse a position that implies the vehicle teleported.
+
+        The check only runs across a meaningful interval: several callers
+        read telemetry inside one cycle, and local position jitters by
+        centimetres, which would otherwise look like a jump.
+        """
+
+        now = time.time()
+        position = (state.north_m, state.east_m, state.down_m)
+
+        if self._last_position is None:
+            self._last_position = position
+            self._last_position_utc = now
+            return
+
+        elapsed = now - self._last_position_utc
+
+        if elapsed < 0.05:
+            return
+
+        moved = math.dist(position, self._last_position)
+        implied = moved / elapsed
+
+        if implied > self._max_plausible_speed_mps:
+            raise ConnectionError(
+                f"{self._drone_id}: position untrusted "
+                f"({implied:.0f} m/s implied over "
+                f"{elapsed * 1000:.0f} ms)"
+            )
+
+        self._last_position = position
+        self._last_position_utc = now
 
     def _require_link(self) -> MavlinkLink:
         if self._link is None or not self._connected:

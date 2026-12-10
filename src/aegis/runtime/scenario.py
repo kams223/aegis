@@ -410,12 +410,33 @@ def evasive_scenario() -> Scenario:
     )
 
 
+def live_scenario() -> Scenario:
+    """No scripted targets: the sensors supply the picture.
+
+    Used when Aegis watches a real or simulated world instead of a
+    scenario. With no ``simulated_*`` sensors configured, nothing is
+    injected anywhere, so this scenario only supplies a name and a loop
+    that keeps running until the operator stops it.
+    """
+
+    return Scenario(
+        name="live",
+        description=(
+            "No scripted targets. Sensor adapters (udp_radar, radar_feed, "
+            "replay) supply every detection."
+        ),
+        duration_s=3600.0,
+        targets=[],
+    )
+
+
 SCENARIO_FACTORIES: dict[str, Callable[[], Scenario]] = {
     "intruder": intruder_scenario,
     "friendly": friendly_scenario,
     "mixed": mixed_scenario,
     "swarm": swarm_scenario,
     "evasive": evasive_scenario,
+    "live": live_scenario,
 }
 
 SCENARIO_NAMES = tuple(sorted(SCENARIO_FACTORIES))
