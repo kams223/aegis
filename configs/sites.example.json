@@ -1,0 +1,12 @@
+{
+  "sites": [
+    {
+      "site_id": "alpha",
+      "config_path": "camera-only.json"
+    },
+    {
+      "site_id": "bravo",
+      "config_path": "runtime.json"
+    }
+  ]
+}
