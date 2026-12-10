@@ -127,3 +127,49 @@ failsafe on `sentinel_01`. The gate was right; the input was wrong.
 - **`NOT READY` from preflight**: fix it. That is what the gate is for.
 - **Engagement queued but nothing flies**: the interceptor is not
   connected; Aegis logs `no MAVLink heartbeat`.
+
+## Camera-only run (P6)
+
+The cameras need pixel detections. `camera_bridge.py` supplies them.
+
+**Terminal 3** — replace the radar bridge with the camera bridge:
+
+```bash
+python tools/demo/camera_bridge.py \
+    --hostiles udpin:0.0.0.0:14542 udpin:0.0.0.0:14543 \
+    --config configs/camera-only.json \
+    --origin 47.397742,8.545594,488.0 \
+    --noise-px 0.5
+```
+
+**Terminal 4** — Aegis runs the camera-only site:
+
+```bash
+python -m aegis.runtime --preflight --config configs/camera-only.json
+python -m aegis.runtime --config configs/camera-only.json \
+    --scenario live --operator none --designate none --duration 120
+```
+
+With `--operator none` and `--designate none` Aegis does nothing on its
+own: you send the sentinel to investigate, lock the track, and engage the
+interceptor from the console (`AEGIS_OPERATOR_NAME` set, then the buttons
+in the tracks table).
+
+### Modes
+
+`--mode oracle` (default) reads the intruders' MAVLink positions and
+projects them into both camera images. It stands in for a detector: the
+geometry is real, the detection is not. This is the mode the tests cover.
+
+`--mode gz` would read Gazebo camera images and run
+`perception.detector` on them. It needs a working gz image transport and
+a model runtime, and has **never been run**. The bridge refuses it
+explicitly rather than pretending.
+
+### What to expect
+
+Tracks appear from cameras only, with a `sensor_mix` advisory already
+saying accuracy falls off with distance. If tracks are jittery, raise
+`--noise-px` realism by lowering it; if nothing appears, check the
+intruders are above the cameras' horizon (the cameras look along +z, the
+`translation_m` z is their height).
