@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -389,6 +390,8 @@ class AegisService:
                 "fleet": [],
                 "engagements": [],
                 "metrics": None,
+                "pending_approvals": 0,
+                "pending": [],
             }
 
         tracks = []
@@ -486,6 +489,20 @@ class AegisService:
             "pending_approvals": len(
                 runner.operator_console.get_pending()
             ),
+            "pending": [
+                {
+                    "engagement_id": pending.engagement_id,
+                    "track_id": pending.track_id,
+                    "interceptor_id": pending.interceptor_id,
+                    "seconds_remaining": max(
+                        0.0,
+                        round(
+                            pending.timeout_at_utc - time.time(), 1
+                        ),
+                    ),
+                }
+                for pending in runner.operator_console.get_pending()
+            ],
         }
 
     # ------------------------------------------------------------------
@@ -498,7 +515,9 @@ class AegisService:
 
         return self._runner
 
-    def approve(self, engagement_id: str) -> dict[str, Any]:
+    def approve(
+        self, engagement_id: str, operator: str = "console"
+    ) -> dict[str, Any]:
         runner = self._require_runner()
 
         if runner.components.engagements.get(engagement_id) is None:
@@ -507,9 +526,12 @@ class AegisService:
             )
 
         runner.operator_console.approve(engagement_id)
+        self._record_decision(engagement_id, "approved", operator)
 
         logger.warning(
-            "operator approved engagement %s", engagement_id
+            "operator %s approved engagement %s",
+            operator,
+            engagement_id,
         )
 
         return {
@@ -517,7 +539,9 @@ class AegisService:
             "state": "approved",
         }
 
-    def deny(self, engagement_id: str) -> dict[str, Any]:
+    def deny(
+        self, engagement_id: str, operator: str = "console"
+    ) -> dict[str, Any]:
         runner = self._require_runner()
 
         if runner.components.engagements.get(engagement_id) is None:
@@ -526,15 +550,43 @@ class AegisService:
             )
 
         runner.operator_console.deny(engagement_id)
+        self._record_decision(engagement_id, "denied", operator)
 
         logger.warning(
-            "operator denied engagement %s", engagement_id
+            "operator %s denied engagement %s",
+            operator,
+            engagement_id,
         )
 
         return {
             "engagement_id": engagement_id,
             "state": "aborted",
         }
+
+    def _record_decision(
+        self, engagement_id: str, decision: str, operator: str
+    ) -> None:
+        """Write who decided what, into the session's audit trail.
+
+        An approval that cannot be attributed to a named person is not a
+        human-in-the-loop decision, it is an anonymous one.
+        """
+
+        if self._session_id is None or self._runner is None:
+            return
+
+        record = self._runner.components.engagements.get(
+            engagement_id
+        )
+
+        self.repository.record_track_event(
+            session_id=self._session_id,
+            track_id=(
+                record.track_id if record is not None else "unknown"
+            ),
+            event=decision,
+            detail=f"{engagement_id} {decision} by {operator}",
+        )
 
     async def emergency_stop(self) -> dict[str, Any]:
         """Abort every engagement and stop the runtime."""
