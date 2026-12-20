@@ -441,6 +441,21 @@ def build_drone(
         home_x=spec.home_position[0],
         home_y=spec.home_position[1],
         home_z=spec.home_position[2],
+        max_accel_mps2=float(
+            spec.params.get("max_accel_mps2", 15.0)
+        ),
+        max_climb_mps=float(
+            spec.params.get("max_climb_mps", 8.0)
+        ),
+        max_descent_mps=float(
+            spec.params.get("max_descent_mps", 6.0)
+        ),
+        wind_mps=tuple(
+            float(value)
+            for value in spec.params.get(
+                "wind_mps", (0.0, 0.0, 0.0)
+            )
+        ),
     )
 
     registry.register(

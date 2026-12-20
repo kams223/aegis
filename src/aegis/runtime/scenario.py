@@ -190,11 +190,38 @@ class SimTarget:
     # when set, the model owns position and velocity
     motion: MotionModel | None = None
 
+    # simulated countermeasure effect: None while unaffected,
+    # otherwise "jammed", "captured" or "destroyed"
+    effect: str | None = None
+    effect_at_s: float | None = None
+
     elapsed_s: float = 0.0
     _distance_travelled_m: float = 0.0
 
+    def apply_effect(self, effect: str) -> bool:
+        """Record a countermeasure effect once; returns whether it landed."""
+
+        if self.effect is not None:
+            return False
+
+        self.effect = effect
+        self.effect_at_s = self.elapsed_s
+        self.velocity = (0.0, 0.0, 0.0)
+
+        return True
+
+    @property
+    def neutralized(self) -> bool:
+        return self.effect in ("jammed", "captured", "destroyed")
+
     def advance(self, dt: float) -> None:
         self.elapsed_s += dt
+
+        if self.neutralized:
+            # a jammed or captured drone stops responding; a destroyed
+            # one is gone and is filtered out of the sensed positions
+            self.velocity = (0.0, 0.0, 0.0)
+            return
 
         previous_x, previous_y, previous_z = self.position
 
@@ -232,8 +259,18 @@ class Scenario:
             target.advance(dt)
 
     @property
+    def observable_targets(self) -> list[SimTarget]:
+        """Targets a sensor can still see: a destroyed one is gone."""
+
+        return [
+            target
+            for target in self.targets
+            if target.effect != "destroyed"
+        ]
+
+    @property
     def positions(self) -> list[tuple[float, float, float]]:
-        return [target.position for target in self.targets]
+        return [target.position for target in self.observable_targets]
 
 
 # ---------------------------------------------------------------------------

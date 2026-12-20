@@ -58,6 +58,10 @@ DESIGNATION_POLICIES = ("none", "zone")
 # the same platform; it is a simulation shortcut, not a sensor model.
 BEACON_ATTACH_RADIUS_M = 30.0
 
+# A track is matched to the nearest ground-truth target when a
+# countermeasure lands. This is a simulation shortcut, not a sensor.
+EFFECT_MATCH_RADIUS_M = 150.0
+
 
 @dataclass
 class SimulationReport:
@@ -79,6 +83,7 @@ class SimulationReport:
     max_threat_score: float = 0.0
     max_threat_level: str = ThreatLevel.NONE.name
     engagement_states: dict[str, int] = field(default_factory=dict)
+    effects: dict[str, int] = field(default_factory=dict)
     healthy: bool = True
     unhealthy_components: list[str] = field(default_factory=list)
     failsafe_events: list[dict] = field(default_factory=list)
@@ -118,6 +123,7 @@ class SimulationReport:
                 "max_level": self.max_threat_level,
             },
             "engagements": self.engagement_states,
+            "effects": self.effects,
             "failsafe": self.failsafe_events,
             "autonomy": self.autonomy,
             "health": {
@@ -169,6 +175,18 @@ class SimulationReport:
                 f"({self.max_threat_level})"
             ),
             f"engagements        {engagement_summary}",
+            (
+                "effects            "
+                + (
+                    ", ".join(
+                        f"{name}={count}"
+                        for name, count in sorted(
+                            self.effects.items()
+                        )
+                    )
+                    or "none"
+                )
+            ),
             (
                 f"autonomy           "
                 f"{self.autonomy.get('level', 'FULL')} "
@@ -415,7 +433,7 @@ class SimulationRunner:
         width = float(spec.params.get("image_width", 1920))
         height = float(spec.params.get("image_height", 1080))
 
-        for target in self.scenario.targets:
+        for target in self.scenario.observable_targets:
             pixel = sensor.enu_to_pixel(target.position)
 
             if pixel is None:
@@ -439,7 +457,7 @@ class SimulationRunner:
 
         cooperative = [
             target
-            for target in self.scenario.targets
+            for target in self.scenario.observable_targets
             if target.beacon_secret is not None
         ]
 
@@ -718,6 +736,56 @@ class SimulationRunner:
     # engagement reconciliation
     # ------------------------------------------------------------------
 
+    def _apply_countermeasure_effect(
+        self, record, track
+    ) -> str:
+        """Apply the countermeasure's effect to the ground-truth target.
+
+        The interceptor reports the command; this decides what the world
+        does about it. Jamming stops the target responding, capture holds
+        it, and a kinetic effect removes it from the sensed picture.
+        """
+
+        effects = {
+            "rf_jam": "jammed",
+            "net_capture": "captured",
+            "kinetic": "destroyed",
+        }
+        effect = effects.get(record.countermeasure.value)
+
+        if effect is None:
+            return "no effect modelled"
+
+        target = None
+        nearest = EFFECT_MATCH_RADIUS_M
+
+        for candidate in self.scenario.targets:
+            if candidate.effect is not None:
+                continue
+
+            distance = math.dist(
+                (track.x, track.y, track.z), candidate.position
+            )
+
+            if distance < nearest:
+                nearest = distance
+                target = candidate
+
+        if target is None:
+            return "no matching target in the truth picture"
+
+        target.apply_effect(effect)
+
+        logger.info(
+            "countermeasure %s on track %s: target %s %s",
+            record.countermeasure.value,
+            track.track_id,
+            target.name,
+            effect,
+        )
+
+        return f"target {target.name} {effect}"
+
     async def _reconcile_engagements(self, now_utc: float) -> None:
         """Promote records to match what the interceptor controller did."""
 
@@ -749,12 +817,16 @@ class SimulationRunner:
             if track.engagement_state == EngagementState.SUCCESS:
                 countermeasure = record.countermeasure
 
+                effect = self._apply_countermeasure_effect(
+                    record, track
+                )
+
                 engagements.complete(
                     record.engagement_id,
                     success=True,
                     summary=(
-                        "simulated neutralization "
-                        f"({countermeasure.value})"
+                        "simulated "
+                        f"{countermeasure.value}: {effect}"
                     ),
                 )
 
@@ -847,6 +919,14 @@ class SimulationRunner:
             key = track.iff_status.value
             iff_counts[key] = iff_counts.get(key, 0) + 1
 
+        effects: dict[str, int] = {}
+
+        for target in self.scenario.targets:
+            if target.effect is not None:
+                effects[target.effect] = (
+                    effects.get(target.effect, 0) + 1
+                )
+
         max_score = 0.0
         max_level = ThreatLevel.NONE
 
@@ -876,6 +956,7 @@ class SimulationRunner:
             engagement_states=(
                 self.components.engagements.count_by_state()
             ),
+            effects=effects,
             healthy=self.runtime.health.is_healthy,
             unhealthy_components=[
                 component.component_id

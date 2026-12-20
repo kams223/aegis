@@ -79,6 +79,10 @@ class AegisNativeDrone(DroneInterface):
         home_x: float = 0.0,
         home_y: float = 0.0,
         home_z: float = 0.0,
+        max_accel_mps2: float = 15.0,
+        max_climb_mps: float = 8.0,
+        max_descent_mps: float = 6.0,
+        wind_mps: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> None:
         super().__init__(
             drone_id=drone_id,
@@ -99,6 +103,12 @@ class AegisNativeDrone(DroneInterface):
         self._vy = 0.0
         self._vz = 0.0
         self._heading = 0.0
+
+        # flight envelope: the simulated vehicle now has inertia
+        self._max_accel_mps2 = max_accel_mps2
+        self._max_climb_mps = max_climb_mps
+        self._max_descent_mps = max_descent_mps
+        self._wind_mps = wind_mps
 
         # simulated health, adjustable for fault injection
         self._battery_pct = 85.0
@@ -313,36 +323,85 @@ class AegisNativeDrone(DroneInterface):
             await asyncio.sleep(0.1)
 
     def _sim_step(self, dt: float) -> None:
-        """Update simulated position toward target."""
+        """Update simulated position toward target with bounded dynamics.
+
+        The vehicle accelerates toward a desired velocity instead of
+        snapping to it, so commands take time to take effect, climbs and
+        descents are rate-limited, and wind (when set) drifts an airborne
+        vehicle. Attitude is still not modelled: this is translation.
+        """
+
+        import math
+
         if self._target_position is None:
-            self._vx *= 0.95
-            self._vy *= 0.95
-            self._vz *= 0.95
+            desired_x = desired_y = desired_z = 0.0
         else:
             tx, ty, tz = self._target_position
             dx = tx - self._x
             dy = ty - self._y
             dz = tz - self._z
-            dist = (dx**2 + dy**2 + dz**2) ** 0.5
+            dist = (dx * dx + dy * dy + dz * dz) ** 0.5
 
-            if dist < 0.5:
-                self._vx = 0.0
-                self._vy = 0.0
-                self._vz = 0.0
+            if dist < 0.25:
+                desired_x = desired_y = desired_z = 0.0
+
+                if (
+                    self._vx * self._vx
+                    + self._vy * self._vy
+                    + self._vz * self._vz
+                ) < 0.25:
+                    # arrived and stopped: hold station
+                    self._target_position = None
             else:
-                speed = min(self._target_speed, dist / dt)
-                self._vx = (dx / dist) * speed
-                self._vy = (dy / dist) * speed
-                self._vz = (dz / dist) * speed
+                # do not command a speed that cannot be braked away
+                # before the waypoint
+                braking = (
+                    2.0 * self._max_accel_mps2 * dist
+                ) ** 0.5
+                speed = min(
+                    self._target_speed,
+                    braking,
+                    dist / dt if dt > 0 else self._target_speed,
+                )
+                ux, uy, uz = dx / dist, dy / dist, dz / dist
+                vz = uz * speed
+                vz = max(
+                    -self._max_descent_mps,
+                    min(self._max_climb_mps, vz),
+                )
+                desired_x = ux * speed
+                desired_y = uy * speed
+                desired_z = vz
 
-        self._x += self._vx * dt
-        self._y += self._vy * dt
-        self._z += self._vz * dt
+        dvx = desired_x - self._vx
+        dvy = desired_y - self._vy
+        dvz = desired_z - self._vz
+        dv = (dvx * dvx + dvy * dvy + dvz * dvz) ** 0.5
+        max_dv = self._max_accel_mps2 * dt
+
+        if dv > max_dv and dv > 0.0:
+            scale = max_dv / dv
+            dvx *= scale
+            dvy *= scale
+            dvz *= scale
+
+        self._vx += dvx
+        self._vy += dvy
+        self._vz += dvz
+
+        wind_x, wind_y, wind_z = (
+            self._wind_mps if self._z > 0.2 else (0.0, 0.0, 0.0)
+        )
+
+        self._x += (self._vx + wind_x) * dt
+        self._y += (self._vy + wind_y) * dt
+        self._z += (self._vz + wind_z) * dt
         self._z = max(0.0, self._z)
 
-        if abs(self._vx) > 0.01 or abs(self._vy) > 0.01:
-            import math
+        if self._z <= 0.0 and self._vz < 0.0:
+            self._vz = 0.0
 
+        if abs(self._vx) > 0.01 or abs(self._vy) > 0.01:
             self._heading = math.degrees(
                 math.atan2(self._vy, self._vx)
             )
