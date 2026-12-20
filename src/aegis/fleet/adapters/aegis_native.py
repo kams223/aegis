@@ -37,6 +37,8 @@ def _sim_telemetry(
     vz: float,
     state: DroneState,
     heading: float = 0.0,
+    roll: float = 0.0,
+    pitch: float = 0.0,
     battery_pct: float = 85.0,
     gps_fix: int = 3,
 ) -> DroneTelemetry:
@@ -50,6 +52,8 @@ def _sim_telemetry(
         vy=vy,
         vz=vz,
         heading=heading,
+        roll=roll,
+        pitch=pitch,
         state=state,
         battery_pct=battery_pct,
         gps_fix=gps_fix,
@@ -83,6 +87,13 @@ class AegisNativeDrone(DroneInterface):
         max_climb_mps: float = 8.0,
         max_descent_mps: float = 6.0,
         wind_mps: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        motor_time_constant_s: float = 0.2,
+        drag_coefficient: float = 0.002,
+        max_tilt_deg: float = 35.0,
+        attitude_time_constant_s: float = 0.15,
+        max_yaw_rate_dps: float = 120.0,
+        max_yaw_accel_dps2: float = 360.0,
+        yaw_time_constant_s: float = 0.2,
     ) -> None:
         super().__init__(
             drone_id=drone_id,
@@ -103,12 +114,28 @@ class AegisNativeDrone(DroneInterface):
         self._vy = 0.0
         self._vz = 0.0
         self._heading = 0.0
+        self._roll_deg = 0.0
+        self._pitch_deg = 0.0
+        self._yaw_rate_dps = 0.0
 
         # flight envelope: the simulated vehicle now has inertia
         self._max_accel_mps2 = max_accel_mps2
         self._max_climb_mps = max_climb_mps
         self._max_descent_mps = max_descent_mps
         self._wind_mps = wind_mps
+        self._motor_time_constant_s = max(
+            motor_time_constant_s, 1e-3
+        )
+        self._drag_coefficient = max(drag_coefficient, 0.0)
+        self._max_tilt_deg = max_tilt_deg
+        self._attitude_time_constant_s = max(
+            attitude_time_constant_s, 1e-3
+        )
+        self._max_yaw_rate_dps = max_yaw_rate_dps
+        self._max_yaw_accel_dps2 = max_yaw_accel_dps2
+        self._yaw_time_constant_s = max(
+            yaw_time_constant_s, 1e-3
+        )
 
         # simulated health, adjustable for fault injection
         self._battery_pct = 85.0
@@ -158,6 +185,8 @@ class AegisNativeDrone(DroneInterface):
             vz=self._vz,
             state=self._state,
             heading=self._heading,
+            roll=self._roll_deg,
+            pitch=self._pitch_deg,
             battery_pct=self._battery_pct,
             gps_fix=self._gps_fix,
         )
@@ -323,15 +352,18 @@ class AegisNativeDrone(DroneInterface):
             await asyncio.sleep(0.1)
 
     def _sim_step(self, dt: float) -> None:
-        """Update simulated position toward target with bounded dynamics.
+        """Advance the simulated vehicle by one step.
 
-        The vehicle accelerates toward a desired velocity instead of
-        snapping to it, so commands take time to take effect, climbs and
-        descents are rate-limited, and wind (when set) drifts an airborne
-        vehicle. Attitude is still not modelled: this is translation.
+        The vehicle has a first-order motor response with bounded thrust
+        acceleration, quadratic drag, yaw-rate and yaw-acceleration
+        limits, and attitude that tilts toward the horizontal
+        acceleration it is generating. Attitude does not feed back into
+        thrust direction: the guidance law commands world-frame velocity.
         """
 
         import math
+
+        gravity = 9.80665
 
         if self._target_position is None:
             desired_x = desired_y = desired_z = 0.0
@@ -373,21 +405,95 @@ class AegisNativeDrone(DroneInterface):
                 desired_y = uy * speed
                 desired_z = vz
 
-        dvx = desired_x - self._vx
-        dvy = desired_y - self._vy
-        dvz = desired_z - self._vz
-        dv = (dvx * dvx + dvy * dvy + dvz * dvz) ** 0.5
-        max_dv = self._max_accel_mps2 * dt
+        # motor: thrust ramps with the velocity error (first-order lag)
+        # and saturates at the airframe's acceleration limit
+        ax = (desired_x - self._vx) / self._motor_time_constant_s
+        ay = (desired_y - self._vy) / self._motor_time_constant_s
+        az = (desired_z - self._vz) / self._motor_time_constant_s
+        accel = (ax * ax + ay * ay + az * az) ** 0.5
 
-        if dv > max_dv and dv > 0.0:
-            scale = max_dv / dv
-            dvx *= scale
-            dvy *= scale
-            dvz *= scale
+        if accel > self._max_accel_mps2 and accel > 0.0:
+            scale = self._max_accel_mps2 / accel
+            ax *= scale
+            ay *= scale
+            az *= scale
 
-        self._vx += dvx
-        self._vy += dvy
-        self._vz += dvz
+        # attitude targets follow the horizontal thrust acceleration;
+        # positive pitch is forward acceleration, positive roll is right
+        heading_rad = math.radians(self._heading)
+        forward = (
+            ax * math.cos(heading_rad)
+            + ay * math.sin(heading_rad)
+        )
+        right = (
+            ax * math.sin(heading_rad)
+            - ay * math.cos(heading_rad)
+        )
+        pitch_target = math.degrees(
+            math.atan2(forward, gravity)
+        )
+        roll_target = math.degrees(math.atan2(right, gravity))
+        tilt = math.hypot(pitch_target, roll_target)
+
+        if tilt > self._max_tilt_deg and tilt > 0.0:
+            scale = self._max_tilt_deg / tilt
+            pitch_target *= scale
+            roll_target *= scale
+
+        blend = min(
+            1.0, dt / self._attitude_time_constant_s
+        )
+        self._pitch_deg += (
+            pitch_target - self._pitch_deg
+        ) * blend
+        self._roll_deg += (
+            roll_target - self._roll_deg
+        ) * blend
+
+        # drag: quadratic, opposing motion through the air
+        speed_now = (
+            self._vx * self._vx
+            + self._vy * self._vy
+            + self._vz * self._vz
+        ) ** 0.5
+        drag = self._drag_coefficient * speed_now
+
+        self._vx += (ax - drag * self._vx) * dt
+        self._vy += (ay - drag * self._vy) * dt
+        self._vz += (az - drag * self._vz) * dt
+
+        # turn dynamics: the heading follows the flight path with
+        # bounded yaw rate and yaw acceleration
+        horizontal_speed = (
+            self._vx * self._vx + self._vy * self._vy
+        ) ** 0.5
+
+        if horizontal_speed > 0.3:
+            desired_heading = math.degrees(
+                math.atan2(self._vy, self._vx)
+            )
+            error = (
+                desired_heading - self._heading + 180.0
+            ) % 360.0 - 180.0
+            rate_target = max(
+                -self._max_yaw_rate_dps,
+                min(
+                    self._max_yaw_rate_dps,
+                    error / self._yaw_time_constant_s,
+                ),
+            )
+            delta_rate = rate_target - self._yaw_rate_dps
+            max_delta = self._max_yaw_accel_dps2 * dt
+
+            if abs(delta_rate) > max_delta:
+                delta_rate = math.copysign(
+                    max_delta, delta_rate
+                )
+
+            self._yaw_rate_dps += delta_rate
+            self._heading = (
+                self._heading + self._yaw_rate_dps * dt
+            ) % 360.0
 
         wind_x, wind_y, wind_z = (
             self._wind_mps if self._z > 0.2 else (0.0, 0.0, 0.0)
@@ -400,11 +506,6 @@ class AegisNativeDrone(DroneInterface):
 
         if self._z <= 0.0 and self._vz < 0.0:
             self._vz = 0.0
-
-        if abs(self._vx) > 0.01 or abs(self._vy) > 0.01:
-            self._heading = math.degrees(
-                math.atan2(self._vy, self._vx)
-            )
 
         if self._state == DroneState.TAKEOFF and self._z > 1.5:
             self._state = DroneState.PATROL

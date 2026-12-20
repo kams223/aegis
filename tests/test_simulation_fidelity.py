@@ -53,9 +53,11 @@ def test_the_climb_rate_is_limited():
     drone._target_position = (0.0, 0.0, 500.0)
     drone._target_speed = 20.0
 
-    drone._sim_step(0.1)
+    for _ in range(30):
+        drone._sim_step(0.1)
+        assert drone._vz <= 3.0 + 1e-6
 
-    assert drone._vz == pytest.approx(3.0)
+    assert drone._vz == pytest.approx(3.0, abs=0.1)
 
 
 def test_the_descent_rate_is_limited():
@@ -66,9 +68,11 @@ def test_the_descent_rate_is_limited():
     drone._target_position = (0.0, 0.0, 0.0)
     drone._target_speed = 20.0
 
-    drone._sim_step(0.1)
+    for _ in range(30):
+        drone._sim_step(0.1)
+        assert drone._vz >= -2.0 - 1e-6
 
-    assert drone._vz == pytest.approx(-2.0)
+    assert drone._vz == pytest.approx(-2.0, abs=0.1)
 
 
 def test_wind_drifts_an_airborne_vehicle():
@@ -100,6 +104,87 @@ def test_arrival_holds_station():
 
     assert drone._target_position is None
     assert _speed(drone) < 0.5
+
+
+def test_motor_response_lags_the_velocity_command():
+    fast = _drone(
+        max_accel_mps2=100.0, motor_time_constant_s=0.05
+    )
+    slow = _drone(
+        max_accel_mps2=100.0, motor_time_constant_s=2.0
+    )
+
+    for drone in (fast, slow):
+        drone._target_position = (1000.0, 0.0, 50.0)
+        drone._target_speed = 20.0
+        drone._sim_step(0.1)
+
+    assert _speed(fast) > _speed(slow)
+    assert _speed(fast) == pytest.approx(10.0, abs=0.3)
+    assert _speed(slow) == pytest.approx(1.0, abs=0.3)
+
+
+def test_drag_slows_the_vehicle():
+    clean = _drone(drag_coefficient=0.0)
+    draggy = _drone(drag_coefficient=0.01)
+
+    for drone in (clean, draggy):
+        drone._z = 50.0
+        drone._vx = 30.0
+        drone._sim_step(0.1)
+
+    assert abs(draggy._vx) < abs(clean._vx)
+
+
+def test_turning_is_rate_and_acceleration_limited():
+    drone = _drone(
+        max_accel_mps2=20.0,
+        max_yaw_rate_dps=90.0,
+        max_yaw_accel_dps2=180.0,
+        yaw_time_constant_s=0.2,
+    )
+    drone._z = 50.0
+    drone._vx = 10.0
+    drone._target_position = (0.0, 1000.0, 50.0)
+    drone._target_speed = 10.0
+
+    drone._sim_step(0.1)
+
+    # the flight path has turned, but the heading lags far behind the
+    # 90 degrees between the two legs
+    assert 0.0 < drone._heading < 20.0
+
+    for _ in range(80):
+        drone._sim_step(0.1)
+
+    assert drone._heading == pytest.approx(90.0, abs=15.0)
+
+
+async def test_attitude_tilts_toward_acceleration_and_reports_it():
+    drone = _drone(
+        max_accel_mps2=15.0,
+        max_tilt_deg=35.0,
+        attitude_time_constant_s=0.15,
+    )
+    drone._z = 50.0
+    drone._target_position = (1000.0, 0.0, 50.0)
+    drone._target_speed = 20.0
+
+    drone._sim_step(0.1)
+
+    # lagged, not at the 35 degree limit yet
+    assert 0.0 < drone._pitch_deg < 35.0
+    assert abs(drone._roll_deg) < 1e-6
+
+    for _ in range(5):
+        drone._sim_step(0.1)
+
+    assert drone._pitch_deg > 30.0
+
+    telemetry = await drone.get_telemetry()
+
+    assert telemetry.pitch == pytest.approx(drone._pitch_deg)
+    assert telemetry.roll == pytest.approx(drone._roll_deg)
 
 
 # ---------------------------------------------------------------------------

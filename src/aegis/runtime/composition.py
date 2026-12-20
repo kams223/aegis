@@ -456,6 +456,27 @@ def build_drone(
                 "wind_mps", (0.0, 0.0, 0.0)
             )
         ),
+        motor_time_constant_s=float(
+            spec.params.get("motor_time_constant_s", 0.2)
+        ),
+        drag_coefficient=float(
+            spec.params.get("drag_coefficient", 0.002)
+        ),
+        max_tilt_deg=float(
+            spec.params.get("max_tilt_deg", 35.0)
+        ),
+        attitude_time_constant_s=float(
+            spec.params.get("attitude_time_constant_s", 0.15)
+        ),
+        max_yaw_rate_dps=float(
+            spec.params.get("max_yaw_rate_dps", 120.0)
+        ),
+        max_yaw_accel_dps2=float(
+            spec.params.get("max_yaw_accel_dps2", 360.0)
+        ),
+        yaw_time_constant_s=float(
+            spec.params.get("yaw_time_constant_s", 0.2)
+        ),
     )
 
     registry.register(
