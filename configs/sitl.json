@@ -113,7 +113,8 @@
   },
   "controllers": {
     "interceptor_speed_mps": 15.0,
-    "engagement_range_m": 60.0
+    "engagement_range_m": 12.0,
+    "handoff_range_m": 50.0
   },
   "console": {
     "host": "127.0.0.1",

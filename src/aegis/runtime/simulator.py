@@ -16,6 +16,7 @@ physical system attached.
 from __future__ import annotations
 
 import asyncio
+import random
 
 import logging
 import math
@@ -38,6 +39,7 @@ from aegis.runtime.config import (
 from aegis.runtime.degradation import DegradationPolicy
 from aegis.runtime.operator import OperatorIntentStore
 from aegis.runtime.recorder import SessionRecorder
+from aegis.runtime.onboard_observer import simulated_camera_bearing
 from aegis.world_model.terrain import TerrainGrid
 from aegis.runtime.evaluation import (
     MetricsCollector,
@@ -235,6 +237,7 @@ class SimulationRunner:
         designate: str = "none",
         config: SystemConfig | None = None,
         recorder: SessionRecorder | None = None,
+        onboard_observer=None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(
@@ -259,6 +262,8 @@ class SimulationRunner:
         self.operator = operator
         self.designate = designate
         self.recorder = recorder
+        self._onboard_observer = onboard_observer
+        self._observer_rng = random.Random(11)
 
         self._designated: set[str] = set()
         self._threat_levels: dict[str, str] = {}
@@ -276,6 +281,10 @@ class SimulationRunner:
         self._period = 1.0 / self.config.fusion_rate_hz
 
         self.components = build_system(self.config)
+
+        # simulated sentinels get a camera source unless a real gimbal
+        # observer was supplied explicitly
+        self._wire_sentinel_observer()
 
         # the controllers must not fly into ground the survey can see
         if self.terrain is not None:
@@ -328,6 +337,62 @@ class SimulationRunner:
         )
 
         self._wire_callbacks()
+
+    # ------------------------------------------------------------------
+    # sentinel onboard observer
+    # ------------------------------------------------------------------
+
+    def bind_onboard_observer(self, observer) -> None:
+        """Bind a real gimbal-camera observer, or restore the default."""
+
+        self._onboard_observer = observer
+
+        if self.components.sentinel_controller is not None:
+            self.components.sentinel_controller.set_onboard_observer(
+                observer or self._simulated_onboard_observer
+            )
+
+    # explicit alias for binding a gimbal camera source
+    bind_gimbal_camera = bind_onboard_observer
+
+    def _wire_sentinel_observer(self) -> None:
+        sentinel = self.components.sentinel_controller
+
+        if sentinel is None:
+            return
+
+        sentinel.set_onboard_observer(
+            self._onboard_observer or self._simulated_onboard_observer
+        )
+
+    async def _simulated_onboard_observer(
+        self, drone_id, telemetry, track
+    ):
+        """Gimbal bearing from scripted truth, or the track when live."""
+
+        targets = self.scenario.observable_targets
+
+        if targets:
+            nearest = min(
+                targets,
+                key=lambda target: math.dist(
+                    (track.x, track.y, track.z),
+                    target.position,
+                ),
+            )
+            target_position = nearest.position
+        else:
+            # live scenario: there is no scripted truth to read, so the
+            # simulated gimbal is assumed to be pointed at the track
+            target_position = (track.x, track.y, track.z)
+
+        return simulated_camera_bearing(
+            origin=(telemetry.x, telemetry.y, telemetry.z),
+            target=target_position,
+            sigma_rad=0.005,
+            rng=self._observer_rng,
+            sensor_id=f"{drone_id}_gimbal",
+        )
 
     # ------------------------------------------------------------------
     # construction

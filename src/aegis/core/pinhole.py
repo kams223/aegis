@@ -27,6 +27,13 @@ class PinholeIntrinsics:
             raise ValueError("focal lengths must be positive")
 
 
+# Default onboard gimbal intrinsics used by the simulator and demo when a
+# vehicle has no explicit camera calibration. 1280x720, ~63 degree HFOV.
+DEFAULT_ONBOARD_INTRINSICS = PinholeIntrinsics(
+    fx=800.0, fy=800.0, cx=640.0, cy=360.0
+)
+
+
 def image_point_to_camera_ray(
     u: float,
     v: float,

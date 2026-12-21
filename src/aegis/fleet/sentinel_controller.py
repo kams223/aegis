@@ -61,6 +61,20 @@ class SentinelController:
         self._onboard_observer = onboard_observer
         self._patrol_sectors: dict[str, tuple[float, float, float]] = {}
 
+    def set_onboard_observer(
+        self, observer: OnboardObserver | None
+    ) -> None:
+        """Bind (or clear) the camera source used during investigation."""
+
+        self._onboard_observer = observer
+
+    @property
+    def onboard_observer(self) -> OnboardObserver | None:
+        return self._onboard_observer
+
+    # explicit alias for callers wiring a real gimbal camera
+    bind_gimbal_camera = set_onboard_observer
+
     def define_patrol_sector(
         self,
         sentinel_id: str,

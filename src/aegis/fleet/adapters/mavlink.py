@@ -54,6 +54,8 @@ MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
 MAV_CMD_DO_CHANGE_SPEED = 178
 MAV_CMD_COMPONENT_ARM_DISARM = 400
 MAV_CMD_DO_SET_MODE = 176
+MAV_CMD_USER_1 = 31000
+MAV_CMD_USER_2 = 31001
 
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 
@@ -644,11 +646,47 @@ class MAVLinkDrone(DroneInterface):
     async def send_terminal_cue(
         self, cue: TerminalPursuitCue
     ) -> None:
+        """Serialize a terminal cue as MAV_CMD_USER_1 for a companion.
+
+        Parameters: target east, target north, target up (ENU metres),
+        closing speed (m/s), terrain altitude floor (ENU metres),
+        grant TTL (ms), reserved.
+        """
+
         self._terminal_cue = cue
         self._target_id = cue.track_id
 
+        link = self._link
+
+        if link is None:
+            link = self._require_link()
+
+        link.command_long(
+            MAV_CMD_USER_1,
+            (
+                float(cue.target_enu_pos[0]),
+                float(cue.target_enu_pos[1]),
+                float(cue.target_enu_pos[2]),
+                float(cue.closing_speed_mps),
+                float(cue.min_altitude_enu),
+                float(cue.grant_ttl_ms),
+                0.0,
+            ),
+        )
+
     async def revoke_terminal_cue(self) -> None:
         self._terminal_cue = None
+
+        if self._link is not None:
+            try:
+                self._link.command_long(
+                    MAV_CMD_USER_2, (0.0,) * 7
+                )
+            except Exception:  # noqa: BLE001 - revoke still clears locally
+                logger.exception(
+                    "%s: failed to send USER_2 revoke",
+                    self._drone_id,
+                )
 
     @property
     def terminal_cue(self) -> TerminalPursuitCue | None:

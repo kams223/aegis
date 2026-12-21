@@ -103,6 +103,12 @@ class SystemComponents:
     def roe(self) -> ROEConfig:
         return self.config.engagement
 
+    @property
+    def engagement_manager(self) -> EngagementManager | None:
+        """Alias for ``engagements`` used by controller wiring."""
+
+        return self.engagements
+
     def drones_by_role(
         self, role: DroneRole
     ) -> list[DroneInterface]:
@@ -582,6 +588,7 @@ def build_system(config: SystemConfig) -> SystemComponents:
         engagement_range_m=(
             config.controllers.engagement_range_m
         ),
+        handoff_range_m=config.controllers.handoff_range_m,
         authority=authority,
         engagement_manager=engagements,
     )

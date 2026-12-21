@@ -96,7 +96,11 @@ def test_controller_limits_come_from_configuration():
     )
     assert (
         system.interceptor_controller.engagement_range_m
-        == pytest.approx(60.0)
+        == pytest.approx(12.0)
+    )
+    assert (
+        system.interceptor_controller.handoff_range_m
+        == pytest.approx(50.0)
     )
 
 

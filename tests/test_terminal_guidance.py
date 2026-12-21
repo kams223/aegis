@@ -1,7 +1,10 @@
 """Camera-only sentinel lock, ROE gate, and two-tier terminal guidance."""
 
+import asyncio
+import json
 import math
 import time
+from pathlib import Path
 
 import pytest
 
@@ -24,6 +27,8 @@ from aegis.edge.terminal_guidance import (
 from aegis.engagement.manager import EngagementManager
 from aegis.fleet.adapters.aegis_native import AegisNativeDrone
 from aegis.fleet.adapters.mavlink import (
+    MAV_CMD_USER_1,
+    MAV_CMD_USER_2,
     MAVLinkDrone,
     MavlinkTelemetry,
     PyMavlinkLink,
@@ -41,6 +46,9 @@ from aegis.fleet.models import (
 )
 from aegis.fleet.sentinel_controller import SentinelController
 from aegis.fleet.task_assigner import TaskAssigner
+from aegis.runtime.config import SystemConfig
+from aegis.runtime.scenario import Scenario, SimTarget
+from aegis.runtime.simulator import SimulationRunner
 from aegis.runtime.triangulation import CameraBearing
 
 
@@ -261,7 +269,7 @@ async def test_interceptor_holds_until_engagement_is_approved():
     authority.grant("interceptor_01", reason="test")
 
     manager = EngagementManager(fleet)
-    track = _track()
+    track = _track(x=30.0)
 
     record = manager.queue(
         track, "interceptor_01", CountermeasureType.RF_JAM
@@ -571,3 +579,204 @@ async def test_edge_pn_responds_to_los_rate_and_enforces_floor():
     )
     assert low is not None
     assert low[2] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# runtime wiring: MAVLink cue transport, config hierarchy, camera-only E2E
+# ---------------------------------------------------------------------------
+
+
+async def test_mavlink_terminal_cue_uses_user_commands():
+    link = RecordingLink()
+    drone = _mavlink_drone(DroneRole.INTERCEPTOR, link)
+    await drone.connect()
+
+    cue = TerminalPursuitCue(
+        track_id="T-1",
+        target_enu_pos=(100.0, 20.0, 70.0),
+        target_enu_vel=(-6.0, -4.0, 0.0),
+        closing_speed_mps=20.0,
+        min_altitude_enu=60.0,
+        grant_ttl_ms=500,
+        timestamp_monotonic=1.0,
+    )
+
+    await drone.send_terminal_cue(cue)
+
+    command, params = link.commands[-1]
+    assert command == MAV_CMD_USER_1
+    assert params[0] == pytest.approx(100.0)
+    assert params[1] == pytest.approx(20.0)
+    assert params[2] == pytest.approx(70.0)
+    assert params[3] == pytest.approx(20.0)
+    assert params[4] == pytest.approx(60.0)
+    assert params[5] == pytest.approx(500.0)
+
+    await drone.revoke_terminal_cue()
+
+    command, params = link.commands[-1]
+    assert command == MAV_CMD_USER_2
+    assert params == (0.0,) * 7
+    assert drone.terminal_cue is None
+
+
+def test_every_shipped_config_hands_off_before_engaging():
+    for name in (
+        "runtime.json",
+        "camera-only.json",
+        "demo.json",
+        "sitl.json",
+    ):
+        config = SystemConfig.from_file(
+            Path("configs") / name
+        )
+        assert (
+            config.controllers.handoff_range_m
+            > config.controllers.engagement_range_m
+        )
+
+
+def _camera_only_native_config() -> SystemConfig:
+    document = json.loads(
+        Path("configs/camera-only.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    # keep the camera-only sensor set but use the deterministic native
+    # vehicles and a simulated camera so the test needs no PX4 or UDP feed
+    document["sensors"] = [
+        {
+            "sensor_id": "camera_01",
+            "sensor_type": "camera",
+            "mount": "ground",
+            "adapter": "simulated_camera",
+            "position": [0.0, 0.0, 10.0],
+            "look_at": [150.0, 100.0, 30.0],
+            "intrinsics": [1200.0, 1200.0, 960.0, 540.0],
+            "update_rate_hz": 30.0,
+            "params": {
+                "image_width": 1920,
+                "image_height": 1080,
+                "pixel_noise": 0.0,
+            },
+        }
+    ]
+    document["fleet"] = [
+        {
+            "drone_id": "sentinel_01",
+            "asset_id": "S-001",
+            "role": "sentinel",
+            "adapter": "aegis_native",
+            "capabilities": [
+                "EO_CAMERA",
+                "IR_CAMERA",
+                "IFF_BEACON",
+            ],
+            "home": [50.0, 100.0, 0.0],
+            "iff": {
+                "status": "friendly_aegis",
+                "secret": "camera-only-sentinel",
+            },
+            "params": {
+                "takeoff_altitude_m": 30.0,
+                "patrol_sector": [50.0, 100.0, 30.0],
+            },
+        },
+        {
+            "drone_id": "interceptor_01",
+            "asset_id": "I-001",
+            "role": "interceptor",
+            "adapter": "aegis_native",
+            "capabilities": [
+                "RF_JAMMER",
+                "NET_LAUNCHER",
+                "EO_CAMERA",
+            ],
+            "home": [100.0, 50.0, 0.0],
+            "iff": {
+                "status": "friendly_aegis",
+                "secret": "camera-only-interceptor",
+            },
+            "params": {"takeoff_altitude_m": 25.0},
+        },
+    ]
+
+    return SystemConfig.from_dict(document)
+
+
+async def test_camera_only_sentinel_lock_to_terminal_success():
+    config = _camera_only_native_config()
+    scenario = Scenario(
+        name="live",
+        description="camera-only sentinel handoff",
+        duration_s=10.0,
+        targets=[
+            SimTarget(
+                name="contact-1",
+                label="drone",
+                position=(150.0, 100.0, 30.0),
+                velocity=(-6.0, -4.0, 0.0),
+            )
+        ],
+    )
+
+    runner = SimulationRunner(
+        scenario,
+        mode="supervised",
+        operator="none",
+        designate="none",
+        config=config,
+    )
+
+    assert (
+        runner.components.sentinel_controller.onboard_observer
+        is not None
+    )
+
+    task = asyncio.create_task(runner.run(10.0))
+    phases: set[GuidancePhase] = set()
+    approved_engagement = None
+
+    try:
+        while not task.done():
+            await asyncio.sleep(0.02)
+            phase = (
+                runner.components.interceptor_controller
+                .guidance_phase.get("interceptor_01")
+            )
+            if phase is not None:
+                phases.add(phase)
+
+            if approved_engagement is None:
+                pending = (
+                    runner.components.engagements.get_pending_approval()
+                )
+                if pending:
+                    record = pending[0]
+                    track = runner.components.track_manager.tracks.get(
+                        record.track_id
+                    )
+                    assert track is not None
+                    # the sentinel camera observer, not a scripted
+                    # designation, promoted this track
+                    assert track.iff_status is IffStatus.HOSTILE
+                    assert (
+                        "sentinel_01_gimbal"
+                        in track.contributing_sensors
+                    )
+                    runner.engagement_callback.human_override.approve(
+                        record.engagement_id, "alice"
+                    )
+                    approved_engagement = record.engagement_id
+
+        report = await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert approved_engagement is not None
+    assert report.engagement_states.get("success") == 1
+    assert GuidancePhase.MID_COURSE in phases
+    assert GuidancePhase.TERMINAL_HANDOFF in phases

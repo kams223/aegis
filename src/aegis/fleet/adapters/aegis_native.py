@@ -7,10 +7,15 @@ backend suitable for testing and development.
 """
 
 import asyncio
+import math
 import time
 import uuid
 from collections.abc import Sequence
 
+from aegis.core.pinhole import (
+    DEFAULT_ONBOARD_INTRINSICS,
+    PinholeIntrinsics,
+)
 from aegis.core.types import (
     Capability,
     CountermeasureType,
@@ -18,6 +23,10 @@ from aegis.core.types import (
     DroneState,
     DroneTelemetry,
     SensorInfo,
+)
+from aegis.edge.terminal_guidance import (
+    EdgeTerminalController,
+    enu_to_optical,
 )
 from aegis.fleet.drone_interface import DroneInterface
 from aegis.fleet.models import TerminalPursuitCue
@@ -95,6 +104,7 @@ class AegisNativeDrone(DroneInterface):
         max_yaw_rate_dps: float = 120.0,
         max_yaw_accel_dps2: float = 360.0,
         yaw_time_constant_s: float = 0.2,
+        camera_intrinsics: PinholeIntrinsics | None = None,
     ) -> None:
         super().__init__(
             drone_id=drone_id,
@@ -152,6 +162,10 @@ class AegisNativeDrone(DroneInterface):
         self._countermeasure: CountermeasureType | None = None
         self._terminal_cue: TerminalPursuitCue | None = None
         self._velocity_override: tuple[float, float, float] | None = None
+        self._camera_intrinsics = (
+            camera_intrinsics or DEFAULT_ONBOARD_INTRINSICS
+        )
+        self._edge_controller: EdgeTerminalController | None = None
 
         # background update task
         self._update_task: asyncio.Task[None] | None = None
@@ -349,13 +363,32 @@ class AegisNativeDrone(DroneInterface):
         self, cue: TerminalPursuitCue
     ) -> None:
         self._terminal_cue = cue
+        self._target_id = cue.track_id
+        self._target_position = None
+
+        if self._edge_controller is None:
+            self._edge_controller = EdgeTerminalController(
+                self, self._camera_intrinsics
+            )
+
+        self._edge_controller.receive_cue(
+            cue, now_monotonic=time.monotonic()
+        )
 
     async def revoke_terminal_cue(self) -> None:
         self._terminal_cue = None
+        self._velocity_override = None
+
+        if self._edge_controller is not None:
+            self._edge_controller.revoke_cue()
 
     @property
     def terminal_cue(self) -> TerminalPursuitCue | None:
         return self._terminal_cue
+
+    @property
+    def edge_controller(self) -> EdgeTerminalController | None:
+        return self._edge_controller
 
     # ------------------------------------------------------------------
     # formation
@@ -386,10 +419,75 @@ class AegisNativeDrone(DroneInterface):
     # ------------------------------------------------------------------
 
     async def _sim_loop(self) -> None:
-        """Simulate drone flight dynamics while connected."""
+        """Simulate flight dynamics and the onboard terminal loop at 50 Hz."""
         while self._connected:
-            self._sim_step(0.1)
-            await asyncio.sleep(0.1)
+            await self._edge_step(0.02)
+            self._sim_step(0.02)
+            await asyncio.sleep(0.02)
+
+    async def _edge_step(self, dt: float) -> None:
+        """Run one 50 Hz edge terminal-guidance update from a camera pixel."""
+
+        if self._terminal_cue is None or self._edge_controller is None:
+            return
+
+        now = time.monotonic()
+
+        if not self._edge_controller.is_cue_valid(now):
+            self._terminal_cue = None
+            self._velocity_override = None
+            self._edge_controller.revoke_cue()
+            return
+
+        pixel = self._target_pixel()
+
+        if pixel is None:
+            # no camera observation: do not keep flying a stale velocity
+            self._velocity_override = None
+            return
+
+        telemetry = await self.get_telemetry()
+
+        await self._edge_controller.update(
+            pixel[0], pixel[1], now, telemetry
+        )
+
+        if self._edge_controller.state != "ACTIVE":
+            self._terminal_cue = None
+            self._velocity_override = None
+
+    def _target_pixel(self) -> tuple[float, float] | None:
+        """Project the cued target into the forward onboard camera."""
+
+        if self._terminal_cue is None:
+            return None
+
+        tx, ty, tz = self._terminal_cue.target_enu_pos
+        dx = tx - self._x
+        dy = ty - self._y
+        dz = tz - self._z
+        distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+        if distance <= 1e-6:
+            return None
+
+        optical = enu_to_optical(
+            (dx / distance, dy / distance, dz / distance),
+            roll_deg=self._roll_deg,
+            pitch_deg=self._pitch_deg,
+            heading_deg=self._heading,
+        )
+
+        if optical[2] <= 1e-3:
+            return None
+
+        intrinsics = self._camera_intrinsics
+        return (
+            intrinsics.fx * optical[0] / optical[2]
+            + intrinsics.cx,
+            intrinsics.fy * optical[1] / optical[2]
+            + intrinsics.cy,
+        )
 
     def _sim_step(self, dt: float) -> None:
         """Advance the simulated vehicle by one step.

@@ -46,18 +46,18 @@ def _unit(v: Vector) -> Vector:
     return (v[0] / length, v[1] / length, v[2] / length)
 
 
-def optical_to_enu(
-    ray: Vector,
+def _body_basis(
     *,
     roll_deg: float,
     pitch_deg: float,
     heading_deg: float,
-) -> Vector:
-    """Rotate an optical-frame ray (+X right, +Y down, +Z forward) to ENU.
+) -> tuple[Vector, Vector, Vector]:
+    """Return (optical-right, optical-down, optical-forward) in ENU.
 
-    Conventions match ``DroneTelemetry`` and the native flight model:
-    heading is degrees counter-clockwise from +x (east), positive pitch is
-    nose-down/forward tilt and positive roll is right-side-down.
+    Optical axes are +x right, +y down, +z forward. Conventions match
+    ``DroneTelemetry`` and the native flight model: heading is degrees
+    counter-clockwise from +x (east), positive pitch is nose-down/forward
+    tilt and positive roll is right-side-down.
     """
 
     heading = math.radians(heading_deg)
@@ -100,14 +100,52 @@ def optical_to_enu(
         for i in range(3)
     )
 
-    # optical x is camera-right, y is down, z is forward
+    return right2, down2, forward1
+
+
+def optical_to_enu(
+    ray: Vector,
+    *,
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+) -> Vector:
+    """Rotate an optical-frame ray (+X right, +Y down, +Z forward) to ENU."""
+
+    right, down, forward = _body_basis(
+        roll_deg=roll_deg,
+        pitch_deg=pitch_deg,
+        heading_deg=heading_deg,
+    )
     x, y, z = ray
     return _unit(
         (
-            x * right2[0] + y * down2[0] + z * forward1[0],
-            x * right2[1] + y * down2[1] + z * forward1[1],
-            x * right2[2] + y * down2[2] + z * forward1[2],
+            x * right[0] + y * down[0] + z * forward[0],
+            x * right[1] + y * down[1] + z * forward[1],
+            x * right[2] + y * down[2] + z * forward[2],
         )
+    )
+
+
+def enu_to_optical(
+    ray: Vector,
+    *,
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+) -> Vector:
+    """Project an ENU direction into the optical frame (+X right, +Y down, +Z forward)."""
+
+    right, down, forward = _body_basis(
+        roll_deg=roll_deg,
+        pitch_deg=pitch_deg,
+        heading_deg=heading_deg,
+    )
+    direction = _unit(ray)
+    return (
+        _dot(direction, right),
+        _dot(direction, down),
+        _dot(direction, forward),
     )
 
 

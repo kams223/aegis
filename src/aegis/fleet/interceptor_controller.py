@@ -51,8 +51,8 @@ class InterceptorController:
         self,
         fleet: FleetManager,
         engagement_speed_mps: float = 15.0,
-        engagement_range_m: float = 50.0,
-        handoff_range_m: float = 40.0,
+        engagement_range_m: float = 12.0,
+        handoff_range_m: float = 50.0,
         authority: AuthorityRegistry | None = None,
         engagement_manager: EngagementManager | None = None,
     ) -> None:
@@ -64,6 +64,12 @@ class InterceptorController:
 
         if handoff_range_m <= 0:
             raise ValueError("handoff_range_m must be positive")
+
+        if handoff_range_m <= engagement_range_m:
+            raise ValueError(
+                "handoff_range_m must be greater than "
+                "engagement_range_m"
+            )
 
         self._fleet = fleet
         self._engagement_speed = engagement_speed_mps
@@ -218,6 +224,16 @@ class InterceptorController:
             self._guidance_phase[drone_id] = (
                 GuidancePhase.TERMINAL_HANDOFF
             )
+
+            # the edge flies the last few metres; when it is inside the
+            # terminal envelope the C2 executes the approved countermeasure
+            if dist <= self._engagement_range:
+                await drone.engage_target(target_id, cm)
+                track.engagement_state = EngagementState.SUCCESS
+                await self._revoke(drone_id, drone)
+                self._fleet.clear_task(drone_id)
+                return
+
             cue = self._terminal_cue(
                 track, telemetry, dist
             )

@@ -172,7 +172,8 @@ class ControllerConfig:
     """Fleet controller limits."""
 
     interceptor_speed_mps: float = 28.0
-    engagement_range_m: float = 60.0
+    engagement_range_m: float = 12.0
+    handoff_range_m: float = 50.0
 
 
 @dataclass(frozen=True)
@@ -470,6 +471,21 @@ class SystemConfig:
             _fail(
                 "controllers.engagement_range_m",
                 "must be positive",
+            )
+
+        if self.controllers.handoff_range_m <= 0:
+            _fail(
+                "controllers.handoff_range_m",
+                "must be positive",
+            )
+
+        if (
+            self.controllers.handoff_range_m
+            <= self.controllers.engagement_range_m
+        ):
+            _fail(
+                "controllers.handoff_range_m",
+                "must be greater than engagement_range_m",
             )
 
         if not 0.0 <= self.engagement.min_threat_for_engagement <= 1.0:
@@ -927,6 +943,13 @@ def _parse_controllers(
                 defaults.engagement_range_m,
             ),
             "controllers.engagement_range_m",
+        ),
+        handoff_range_m=_number(
+            raw.get(
+                "handoff_range_m",
+                defaults.handoff_range_m,
+            ),
+            "controllers.handoff_range_m",
         ),
     )
 
