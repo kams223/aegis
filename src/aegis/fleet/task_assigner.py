@@ -40,7 +40,7 @@ class TaskAssigner:
             if self._authority.is_commandable(drone_id)
         ]
 
-    def assign(
+    async def assign(
         self, tracks: list[UnifiedTrack]
     ) -> list[tuple[str, str, TaskType]]:
         assignments: list[tuple[str, str, TaskType]] = []
@@ -49,21 +49,22 @@ class TaskAssigner:
         )
         for track in sorted_tracks:
             if track.iff_status == IffStatus.HOSTILE:
-                r = self._assign_interceptor(track)
+                r = await self._assign_interceptor(track)
                 if r:
                     assignments.append(r)
             elif track.iff_status == IffStatus.UNKNOWN:
-                r = self._assign_sentinel(track)
+                r = await self._assign_sentinel(track)
                 if r:
                     assignments.append(r)
         return assignments
-    def _assign_sentinel(self, track):
+
+    async def _assign_sentinel(self, track):
         available = self._commandable(
             self._fleet.get_available_sentinels()
         )
         if not available:
             return None
-        best_id = self._nearest_drone(available, track)
+        best_id = await self._nearest_drone(available, track)
         if best_id is None:
             return None
         self._fleet.assign_task(
@@ -72,7 +73,7 @@ class TaskAssigner:
         )
         return (best_id, track.track_id, TaskType.INVESTIGATE)
 
-    def _assign_interceptor(self, track):
+    async def _assign_interceptor(self, track):
         available = self._commandable(
             self._fleet.get_available_interceptors()
         )
@@ -90,7 +91,7 @@ class TaskAssigner:
                 or drone.has_capability(Capability.KINETIC)
             ):
                 continue
-            dist = self._estimate_distance(did, track)
+            dist = await self._estimate_distance(did, track)
             score = -dist
             if score > best_score:
                 best_score = score
@@ -105,25 +106,28 @@ class TaskAssigner:
         )
         return (best_id, track.track_id, TaskType.ENGAGE)
 
-    def _nearest_drone(self, drone_ids, track):
+    async def _nearest_drone(self, drone_ids, track):
         best_id, best_dist = None, float("inf")
         for did in drone_ids:
-            dist = self._estimate_distance(did, track)
+            dist = await self._estimate_distance(did, track)
             if dist < best_dist:
                 best_dist = dist
                 best_id = did
         return best_id
 
-    def _estimate_distance(self, drone_id, track):
+    async def _estimate_distance(self, drone_id, track):
         drone = self._fleet.get(drone_id)
         if drone is None:
             return float("inf")
-        if hasattr(drone, "_x"):
-            dx = drone._x - track.x
-            dy = drone._y - track.y
-            dz = drone._z - track.z
-        else:
+
+        try:
+            telemetry = await drone.get_telemetry()
+        except Exception:  # noqa: BLE001 - an unreadable vehicle is unavailable
             return float("inf")
+
+        dx = telemetry.x - track.x
+        dy = telemetry.y - track.y
+        dz = telemetry.z - track.z
         return (dx**2 + dy**2 + dz**2) ** 0.5
 
     def _select_countermeasure(self, drone_id, track):

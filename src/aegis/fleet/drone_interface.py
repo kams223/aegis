@@ -16,6 +16,7 @@ from aegis.core.types import (
     DroneTelemetry,
     SensorInfo,
 )
+from aegis.fleet.models import TerminalPursuitCue
 
 
 class DroneInterface(ABC):
@@ -165,6 +166,29 @@ class DroneInterface(ABC):
     @abstractmethod
     async def abort(self) -> None:
         """Immediately abort the current mission and hover in place."""
+        ...
+
+    @abstractmethod
+    async def send_velocity_enu(
+        self,
+        vx: float,
+        vy: float,
+        vz: float,
+        yaw_deg: float | None = None,
+    ) -> None:
+        """Command a velocity in ENU (m/s), optionally with a yaw in degrees."""
+        ...
+
+    @abstractmethod
+    async def send_terminal_cue(
+        self, cue: TerminalPursuitCue
+    ) -> None:
+        """Hand a terminal pursuit cue to the vehicle's onboard edge."""
+        ...
+
+    @abstractmethod
+    async def revoke_terminal_cue(self) -> None:
+        """Withdraw any terminal pursuit cue from the onboard edge."""
         ...
 
     # ------------------------------------------------------------------

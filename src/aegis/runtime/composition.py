@@ -572,6 +572,8 @@ def build_system(config: SystemConfig) -> SystemComponents:
             float(sector[2]),
         )
 
+    engagements = EngagementManager(fleet)
+
     interceptor_controller = InterceptorController(
         fleet,
         engagement_speed_mps=(
@@ -580,6 +582,8 @@ def build_system(config: SystemConfig) -> SystemComponents:
         engagement_range_m=(
             config.controllers.engagement_range_m
         ),
+        authority=authority,
+        engagement_manager=engagements,
     )
 
     return SystemComponents(
@@ -598,7 +602,7 @@ def build_system(config: SystemConfig) -> SystemComponents:
         sensor_configs=sensor_configs,
         sentinel_controller=sentinel_controller,
         interceptor_controller=interceptor_controller,
-        engagements=EngagementManager(fleet),
+        engagements=engagements,
         assigner=TaskAssigner(fleet, authority),
         selector=CountermeasureSelector(),
     )

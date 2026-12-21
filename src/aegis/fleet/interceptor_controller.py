@@ -1,34 +1,60 @@
-"""Interceptor controller — track, engage, and confirm kill.
+"""Interceptor controller — track, engage, hand off, and confirm kill.
 
 Interceptor drones are the fist of Aegis. They:
   1. Receive engagement orders from the task assigner
   2. Compute and fly intercept paths to the target
   3. Track the target with continuous position updates
   4. Execute the assigned countermeasure when in range
-  5. Confirm kill and report back
+  5. Hand off terminal pursuit to the onboard edge at close range
+  6. Confirm kill and report back
+
+The controller never commands a vehicle outside Aegis authority, never
+pursues an engagement that has not been approved, and never releases a
+countermeasure itself: MAVLinkDrone.engage_target raises by design.
 """
 
-import asyncio
+from __future__ import annotations
+
+import logging
 import math
+import time
+from typing import TYPE_CHECKING
 
 from aegis.core.types import (
     CountermeasureType,
     DroneState,
     EngagementState,
+    IffStatus,
+    TrackStatus,
     UnifiedTrack,
 )
+from aegis.fleet.authority import AuthorityRegistry
 from aegis.fleet.drone_interface import DroneInterface
 from aegis.fleet.fleet_manager import FleetManager, TaskType
+from aegis.fleet.models import GuidancePhase, TerminalPursuitCue
+
+if TYPE_CHECKING:
+    from aegis.engagement.manager import EngagementManager
+
+logger = logging.getLogger(__name__)
 
 
 class InterceptorController:
     """Manage interceptor drone engagement behavior."""
+
+    # set by the runtime when a survey is configured; absent means the
+    # ground is unknown and nothing is clamped
+    terrain = None
+    safety_margin_m = 30.0
 
     def __init__(
         self,
         fleet: FleetManager,
         engagement_speed_mps: float = 15.0,
         engagement_range_m: float = 50.0,
+        handoff_range_m: float = 40.0,
+        authority: AuthorityRegistry | None = None,
+        engagement_manager: EngagementManager | None = None,
     ) -> None:
         if engagement_speed_mps <= 0:
             raise ValueError("engagement_speed_mps must be positive")
@@ -36,9 +62,16 @@ class InterceptorController:
         if engagement_range_m <= 0:
             raise ValueError("engagement_range_m must be positive")
 
+        if handoff_range_m <= 0:
+            raise ValueError("handoff_range_m must be positive")
+
         self._fleet = fleet
         self._engagement_speed = engagement_speed_mps
         self._engagement_range = engagement_range_m
+        self._handoff_range = handoff_range_m
+        self._authority = authority
+        self._engagement_manager = engagement_manager
+        self._guidance_phase: dict[str, GuidancePhase] = {}
 
     @property
     def engagement_range_m(self) -> float:
@@ -50,6 +83,18 @@ class InterceptorController:
     def engagement_speed_mps(self) -> float:
         return self._engagement_speed
 
+    @property
+    def handoff_range_m(self) -> float:
+        return self._handoff_range
+
+    @property
+    def guidance_phase(self) -> dict[str, GuidancePhase]:
+        return self._guidance_phase
+
+    # ------------------------------------------------------------------
+    # the 10 Hz tick
+    # ------------------------------------------------------------------
+
     async def execute_task(
         self,
         drone_id: str,
@@ -60,38 +105,139 @@ class InterceptorController:
         if drone is None:
             return
 
+        # authority is checked before anything else, including revoke:
+        # the guard refuses gated commands, and a dropped authority must
+        # never leave a terminal loop running.
+        if (
+            self._authority is not None
+            and not self._authority.is_commandable(drone_id)
+        ):
+            self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            await self._revoke(drone_id, drone)
+            return
+
         task = self._fleet.get_task(drone_id)
+
         if task is None or task.task_type != TaskType.ENGAGE:
+            if (
+                self._guidance_phase.get(drone_id)
+                is GuidancePhase.TERMINAL_HANDOFF
+            ):
+                await self._revoke(drone_id, drone)
+            self._guidance_phase[drone_id] = GuidancePhase.MID_COURSE
             await self._standby(drone)
             return
 
         target_id = task.target_id
+
         if target_id is None:
+            self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            await self._revoke(drone_id, drone)
             self._fleet.clear_task(drone_id)
             return
 
         track = tracks.get(target_id)
+
         if track is None:
-            # target lost
+            self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            await self._revoke(drone_id, drone)
             self._fleet.clear_task(drone_id)
             return
 
-        # get countermeasure from task
-        cm = task.parameters.get("countermeasure", CountermeasureType.RF_JAM)
+        if track.status in (
+            TrackStatus.COASTING,
+            TrackStatus.DELETED,
+        ):
+            # a coasting or lost track is not a thing to hand off to an
+            # onboard terminal loop
+            self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            await self._revoke(drone_id, drone)
+            return
+
+        # engagement approval gate: a task alone is not authority to
+        # engage. QUEUED/AWAITING_HUMAN hold; ABORTED/FAILED/SUCCESS stop.
+        if self._engagement_manager is not None:
+            record = self._record_for(target_id)
+
+            if record is None or record.state in (
+                EngagementState.QUEUED,
+                EngagementState.AWAITING_HUMAN,
+            ):
+                self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+                await self._revoke(drone_id, drone)
+                await self._hold(drone)
+                return
+
+            if record.state in (
+                EngagementState.ABORTED,
+                EngagementState.FAILED,
+                EngagementState.SUCCESS,
+            ):
+                self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+                await self._revoke(drone_id, drone)
+                self._fleet.clear_task(drone_id)
+                return
+
+        try:
+            telemetry = await drone.get_telemetry()
+        except Exception:  # noqa: BLE001 - an unreadable vehicle holds
+            self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            await self._revoke(drone_id, drone)
+            return
+
+        cm = task.parameters.get(
+            "countermeasure", CountermeasureType.RF_JAM
+        )
 
         # update track engagement state
         track.assigned_interceptor_id = drone_id
         track.engagement_state = EngagementState.IN_PROGRESS
 
-        # fly toward target
-        dx = track.x - getattr(drone, "_x", 0)
-        dy = track.y - getattr(drone, "_y", 0)
-        dz = track.z - getattr(drone, "_z", 0)
+        dx = track.x - telemetry.x
+        dy = track.y - telemetry.y
+        dz = track.z - telemetry.z
         dist = math.sqrt(dx**2 + dy**2 + dz**2)
 
-        engagement_range = self._engagement_range
+        previous = self._guidance_phase.get(
+            drone_id, GuidancePhase.MID_COURSE
+        )
+        in_terminal = previous is GuidancePhase.TERMINAL_HANDOFF
+        left_terminal = False
 
-        if dist < engagement_range:
+        if in_terminal and dist > self._handoff_range * 1.25:
+            # hysteresis: fall back to mid-course and stop the edge loop
+            await self._revoke(drone_id, drone)
+            in_terminal = False
+            left_terminal = True
+            self._guidance_phase[drone_id] = GuidancePhase.MID_COURSE
+
+        if not in_terminal and dist <= self._handoff_range:
+            in_terminal = True
+
+        if in_terminal:
+            self._guidance_phase[drone_id] = (
+                GuidancePhase.TERMINAL_HANDOFF
+            )
+            cue = self._terminal_cue(
+                track, telemetry, dist
+            )
+
+            try:
+                await drone.send_terminal_cue(cue)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "terminal cue failed for %s", drone_id
+                )
+                self._guidance_phase[drone_id] = (
+                    GuidancePhase.ABORTED
+                )
+                await self._revoke(drone_id, drone)
+
+            return
+
+        self._guidance_phase[drone_id] = GuidancePhase.MID_COURSE
+
+        if dist < self._engagement_range and not left_terminal:
             # engage!
             await drone.engage_target(target_id, cm)
             # in production: wait for kill confirmation
@@ -113,10 +259,83 @@ class InterceptorController:
                     speed=self._engagement_speed,
                 )
 
-    # set by the runtime when a survey is configured; absent means the
-    # ground is unknown and nothing is clamped
-    terrain = None
-    safety_margin_m = 30.0
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+
+    def _record_for(self, track_id: str):
+        assert self._engagement_manager is not None
+
+        active = [
+            record
+            for record in self._engagement_manager.get_active()
+            if record.track_id == track_id
+        ]
+
+        if active:
+            return active[-1]
+
+        return self._engagement_manager.get_by_track(track_id)
+
+    def _terminal_cue(
+        self,
+        track: UnifiedTrack,
+        telemetry,
+        dist: float,
+    ) -> TerminalPursuitCue:
+        if dist > 0.0:
+            ux = (track.x - telemetry.x) / dist
+            uy = (track.y - telemetry.y) / dist
+            uz = (track.z - telemetry.z) / dist
+            rel_vx = track.vx - telemetry.vx
+            rel_vy = track.vy - telemetry.vy
+            rel_vz = track.vz - telemetry.vz
+            closing_speed = -(
+                rel_vx * ux + rel_vy * uy + rel_vz * uz
+            )
+        else:
+            closing_speed = 0.0
+
+        return TerminalPursuitCue(
+            track_id=track.track_id,
+            target_enu_pos=(track.x, track.y, track.z),
+            target_enu_vel=(track.vx, track.vy, track.vz),
+            closing_speed_mps=float(closing_speed),
+            min_altitude_enu=float(
+                self._above_terrain(track.x, track.y, -1e6)
+            ),
+            grant_ttl_ms=500,
+            timestamp_monotonic=time.monotonic(),
+        )
+
+    async def _hold(self, drone: DroneInterface) -> None:
+        """Hold station at the current position, above the terrain."""
+
+        try:
+            telemetry = await drone.get_telemetry()
+        except Exception:  # noqa: BLE001
+            return
+
+        z = self._above_terrain(
+            telemetry.x, telemetry.y, telemetry.z
+        )
+
+        try:
+            await drone.loiter(
+                telemetry.x, telemetry.y, z, radius=50.0
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("hold command failed")
+
+    async def _revoke(
+        self, drone_id: str, drone: DroneInterface
+    ) -> None:
+        try:
+            await drone.revoke_terminal_cue()
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "revoke terminal cue failed for %s", drone_id
+            )
 
     def _above_terrain(self, x: float, y: float, z: float) -> float:
         """Never command a descent into ground the survey can see.
@@ -143,8 +362,16 @@ class InterceptorController:
             DroneState.TRACKING,
             DroneState.ENGAGING,
         ):
-            # loiter at current position
-            if hasattr(drone, "_x"):
-                await drone.loiter(
-                    drone._x, drone._y, 50.0, radius=100.0
-                )
+            try:
+                telemetry = await drone.get_telemetry()
+            except Exception:  # noqa: BLE001
+                return
+
+            await drone.loiter(
+                telemetry.x,
+                telemetry.y,
+                self._above_terrain(
+                    telemetry.x, telemetry.y, 50.0
+                ),
+                radius=100.0,
+            )

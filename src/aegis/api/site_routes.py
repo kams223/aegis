@@ -7,6 +7,7 @@ site's air picture.
 """
 
 import hmac
+import inspect
 import os
 from collections.abc import Callable
 from typing import Any
@@ -65,9 +66,12 @@ def create_sites_router(
 
     authorized = [Depends(require_token)]
 
-    def _run(action):
+    async def _run(action):
         try:
-            return action()
+            result = action()
+            if inspect.isawaitable(result):
+                result = await result
+            return result
 
         except UnknownSite as error:
             raise HTTPException(
@@ -149,12 +153,12 @@ def create_sites_router(
         "/{site_id}/tracks/{track_id}/investigate",
         dependencies=authorized,
     )
-    def investigate(
+    async def investigate(
         site_id: str, track_id: str, operator: str = ""
     ) -> dict[str, Any]:
         service = service_factory()
 
-        return _run(
+        return await _run(
             lambda: service.investigate(
                 site_id, track_id, operator=operator
             )
@@ -163,12 +167,12 @@ def create_sites_router(
     @router.post(
         "/{site_id}/tracks/{track_id}/lock", dependencies=authorized
     )
-    def lock(
+    async def lock(
         site_id: str, track_id: str, operator: str = ""
     ) -> dict[str, Any]:
         service = service_factory()
 
-        return _run(
+        return await _run(
             lambda: service.lock(
                 site_id, track_id, operator=operator
             )
@@ -177,12 +181,12 @@ def create_sites_router(
     @router.post(
         "/{site_id}/tracks/{track_id}/unlock", dependencies=authorized
     )
-    def unlock(
+    async def unlock(
         site_id: str, track_id: str, operator: str = ""
     ) -> dict[str, Any]:
         service = service_factory()
 
-        return _run(
+        return await _run(
             lambda: service.unlock(
                 site_id, track_id, operator=operator
             )
@@ -191,12 +195,12 @@ def create_sites_router(
     @router.post(
         "/{site_id}/tracks/{track_id}/engage", dependencies=authorized
     )
-    def engage(
+    async def engage(
         site_id: str, track_id: str, operator: str = ""
     ) -> dict[str, Any]:
         service = service_factory()
 
-        return _run(
+        return await _run(
             lambda: service.engage(
                 site_id, track_id, operator=operator
             )
@@ -205,12 +209,12 @@ def create_sites_router(
     @router.post(
         "/{site_id}/tracks/{track_id}/clear", dependencies=authorized
     )
-    def clear(
+    async def clear(
         site_id: str, track_id: str, operator: str = ""
     ) -> dict[str, Any]:
         service = service_factory()
 
-        return _run(
+        return await _run(
             lambda: service.clear(
                 site_id, track_id, operator=operator
             )
@@ -224,12 +228,12 @@ def create_sites_router(
         "/{site_id}/engagements/{engagement_id}/approve",
         dependencies=authorized,
     )
-    def approve(
+    async def approve(
         site_id: str, engagement_id: str, operator: str = ""
     ) -> dict[str, Any]:
         service = service_factory()
 
-        return _run(
+        return await _run(
             lambda: service.approve(
                 site_id, engagement_id, operator=operator
             )
@@ -239,12 +243,12 @@ def create_sites_router(
         "/{site_id}/engagements/{engagement_id}/deny",
         dependencies=authorized,
     )
-    def deny(
+    async def deny(
         site_id: str, engagement_id: str, operator: str = ""
     ) -> dict[str, Any]:
         service = service_factory()
 
-        return _run(
+        return await _run(
             lambda: service.deny(
                 site_id, engagement_id, operator=operator
             )

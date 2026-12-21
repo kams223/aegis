@@ -124,7 +124,7 @@ async def test_e2e_kill_chain():
         for track in tm.tracks.values():
             if track.status.value != "deleted":
                 _threat_cb(track, time.time())
-        eng_cb.process_cycle(
+        await eng_cb.process_cycle(
             list(tm.get_active_tracks()), fm.all_drones,
         )
 

@@ -20,6 +20,7 @@ from aegis.core.types import (
     SensorInfo,
 )
 from aegis.fleet.drone_interface import DroneInterface
+from aegis.fleet.models import TerminalPursuitCue
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +150,8 @@ class AegisNativeDrone(DroneInterface):
         # engagement
         self._target_id: str | None = None
         self._countermeasure: CountermeasureType | None = None
+        self._terminal_cue: TerminalPursuitCue | None = None
+        self._velocity_override: tuple[float, float, float] | None = None
 
         # background update task
         self._update_task: asyncio.Task[None] | None = None
@@ -260,27 +263,32 @@ class AegisNativeDrone(DroneInterface):
     async def takeoff(self, altitude_m: float) -> None:
         if not self._armed:
             raise RuntimeError("Drone must be armed before takeoff")
+        self._velocity_override = None
         self._target_position = (self._x, self._y, altitude_m)
         self._target_speed = 3.0
         self._state = DroneState.TAKEOFF
 
     async def land(self) -> None:
+        self._velocity_override = None
         self._target_position = (self._x, self._y, 0.0)
         self._target_speed = 2.0
         self._state = DroneState.LANDING
 
     async def return_to_home(self) -> None:
+        self._velocity_override = None
         self._target_position = self._home
         self._target_speed = 8.0
         self._state = DroneState.RETURNING
 
     async def goto(self, x: float, y: float, z: float, speed: float) -> None:
+        self._velocity_override = None
         self._target_position = (x, y, z)
         self._target_speed = speed
 
     async def loiter(
         self, x: float, y: float, z: float, radius: float
     ) -> None:
+        self._velocity_override = None
         self._target_position = (x, y, z)
         self._target_speed = 5.0
         self._loiter_radius = radius
@@ -310,12 +318,44 @@ class AegisNativeDrone(DroneInterface):
 
     async def abort(self) -> None:
         self._target_position = None
+        self._velocity_override = None
         self._target_id = None
         self._countermeasure = None
         self._vx = 0.0
         self._vy = 0.0
         self._vz = 0.0
         self._state = DroneState.IDLE
+
+    async def send_velocity_enu(
+        self,
+        vx: float,
+        vy: float,
+        vz: float,
+        yaw_deg: float | None = None,
+    ) -> None:
+        """Fly the simulated vehicle at an ENU velocity."""
+
+        self._velocity_override = (
+            float(vx),
+            float(vy),
+            float(vz),
+        )
+        self._target_position = None
+
+        if yaw_deg is not None:
+            self._heading = float(yaw_deg) % 360.0
+
+    async def send_terminal_cue(
+        self, cue: TerminalPursuitCue
+    ) -> None:
+        self._terminal_cue = cue
+
+    async def revoke_terminal_cue(self) -> None:
+        self._terminal_cue = None
+
+    @property
+    def terminal_cue(self) -> TerminalPursuitCue | None:
+        return self._terminal_cue
 
     # ------------------------------------------------------------------
     # formation
@@ -365,7 +405,9 @@ class AegisNativeDrone(DroneInterface):
 
         gravity = 9.80665
 
-        if self._target_position is None:
+        if self._velocity_override is not None:
+            desired_x, desired_y, desired_z = self._velocity_override
+        elif self._target_position is None:
             desired_x = desired_y = desired_z = 0.0
         else:
             tx, ty, tz = self._target_position

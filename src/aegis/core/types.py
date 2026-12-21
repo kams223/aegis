@@ -257,3 +257,27 @@ class SensorInfo:
     update_rate_hz: float = 1.0
     is_healthy: bool = True
     last_update_utc: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Terminal-guidance handoff contracts
+# ---------------------------------------------------------------------------
+
+
+class GuidancePhase(str, Enum):
+    MID_COURSE = "mid_course"
+    TERMINAL_HANDOFF = "terminal_handoff"
+    ABORTED = "aborted"
+
+
+@dataclass(frozen=True)
+class TerminalPursuitCue:
+    """One terminal-handoff grant from the C2 to an onboard edge."""
+
+    track_id: str
+    target_enu_pos: tuple[float, float, float]
+    target_enu_vel: tuple[float, float, float]
+    closing_speed_mps: float
+    min_altitude_enu: float
+    grant_ttl_ms: int = 500
+    timestamp_monotonic: float = 0.0

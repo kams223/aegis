@@ -263,10 +263,12 @@ class AegisRuntime:
                 self._threat_callback(track, now_utc)
 
         if self._engagement_callback is not None:
-            self._engagement_callback(
-                active_tracks,
-                self._drones,
-                now_utc,
+            await _maybe_await(
+                self._engagement_callback(
+                    active_tracks,
+                    self._drones,
+                    now_utc,
+                )
             )
 
         if self._post_cycle_callback is not None:

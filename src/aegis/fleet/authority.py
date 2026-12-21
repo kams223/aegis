@@ -260,6 +260,22 @@ class AuthorityGuard:
         self._check("engage_target")
         await self._inner.engage_target(target_id, countermeasure)
 
+    async def send_velocity_enu(
+        self,
+        vx: float,
+        vy: float,
+        vz: float,
+        yaw_deg: float | None = None,
+    ) -> None:
+        self._check("send_velocity_enu")
+        await self._inner.send_velocity_enu(
+            vx, vy, vz, yaw_deg
+        )
+
+    async def send_terminal_cue(self, cue: Any) -> None:
+        self._check("send_terminal_cue")
+        await self._inner.send_terminal_cue(cue)
+
     async def set_formation(
         self,
         formation: str,
@@ -283,6 +299,11 @@ class AuthorityGuard:
 
     async def return_to_home(self) -> None:
         await self._inner.return_to_home()
+
+    async def revoke_terminal_cue(self) -> None:
+        # withdrawing a cue stops a terminal loop; like abort, it must be
+        # available even when authority has just been taken away
+        await self._inner.revoke_terminal_cue()
 
     # ------------------------------------------------------------------
     # delegation

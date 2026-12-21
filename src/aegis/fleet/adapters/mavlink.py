@@ -41,6 +41,7 @@ from aegis.core.types import (
     SensorInfo,
 )
 from aegis.fleet.drone_interface import DroneInterface
+from aegis.fleet.models import TerminalPursuitCue
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,8 @@ class MavlinkTelemetry:
     ve_mps: float = 0.0
     vd_mps: float = 0.0
     heading_deg: float = 0.0
+    roll_deg: float = 0.0
+    pitch_deg: float = 0.0
     battery_pct: float = 100.0
     gps_fix: int = 0
     armed: bool = False
@@ -119,6 +122,14 @@ class MavlinkLink(Protocol):
         north_m: float,
         east_m: float,
         down_m: float,
+        vn_mps: float,
+        ve_mps: float,
+        vd_mps: float,
+        yaw_deg: float | None,
+    ) -> None: ...
+
+    def velocity_target_ned(
+        self,
         vn_mps: float,
         ve_mps: float,
         vd_mps: float,
@@ -211,6 +222,12 @@ class PyMavlinkLink:
             self._telemetry.heading_deg = math.degrees(
                 float(message.yaw)
             ) % 360.0
+            self._telemetry.roll_deg = math.degrees(
+                getattr(message, "roll", 0.0)
+            )
+            self._telemetry.pitch_deg = math.degrees(
+                getattr(message, "pitch", 0.0)
+            )
 
         elif kind == "GPS_RAW_INT":
             self._telemetry.gps_fix = int(message.fix_type)
@@ -280,6 +297,42 @@ class PyMavlinkLink:
             0.0,
         )
 
+    def velocity_target_ned(
+        self,
+        vn_mps: float,
+        ve_mps: float,
+        vd_mps: float,
+        yaw_deg: float | None,
+    ) -> None:
+        """Send a velocity setpoint; position and acceleration are ignored."""
+
+        if yaw_deg is None:
+            type_mask = 0b110111000111
+            yaw_rad = 0.0
+        else:
+            type_mask = 0b100111000111
+            yaw_rad = math.radians(yaw_deg)
+
+        self._drain()
+        self._mav.mav.set_position_target_local_ned_send(
+            0,
+            self.target_system,
+            self.target_component,
+            self._mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+            type_mask,
+            0.0,
+            0.0,
+            0.0,
+            vn_mps,
+            ve_mps,
+            vd_mps,
+            0.0,
+            0.0,
+            0.0,
+            yaw_rad,
+            0.0,
+        )
+
     def close(self) -> None:
         try:
             self._mav.close()
@@ -336,6 +389,7 @@ class MAVLinkDrone(DroneInterface):
         self._state = DroneState.IDLE
         self._target_id: str | None = None
         self._offboard = False
+        self._terminal_cue: TerminalPursuitCue | None = None
 
         # baseline for the plausibility check: a local position is only
         # meaningful once the estimator has converged
@@ -437,6 +491,8 @@ class MAVLinkDrone(DroneInterface):
             vy=vy,
             vz=vz,
             heading=state.heading_deg,
+            roll=state.roll_deg,
+            pitch=state.pitch_deg,
             state=self._state,
             battery_pct=state.battery_pct,
             gps_fix=state.gps_fix,
@@ -570,6 +626,33 @@ class MAVLinkDrone(DroneInterface):
             "authorizes a commit and hands off to an external effector "
             "component; see the scope boundary in README.md."
         )
+
+    async def send_velocity_enu(
+        self,
+        vx: float,
+        vy: float,
+        vz: float,
+        yaw_deg: float | None = None,
+    ) -> None:
+        """Stream a velocity setpoint in ENU, converted to NED."""
+
+        vn, ve, vd = enu_to_ned(vx, vy, vz)
+        link = self._require_link()
+        self._ensure_offboard()
+        link.velocity_target_ned(vn, ve, vd, yaw_deg)
+
+    async def send_terminal_cue(
+        self, cue: TerminalPursuitCue
+    ) -> None:
+        self._terminal_cue = cue
+        self._target_id = cue.track_id
+
+    async def revoke_terminal_cue(self) -> None:
+        self._terminal_cue = None
+
+    @property
+    def terminal_cue(self) -> TerminalPursuitCue | None:
+        return self._terminal_cue
 
     async def abort(self) -> None:
         """Stop where you are: command the current position as a hold."""

@@ -164,7 +164,7 @@ async def _command_when_tracked(
         if confirmed:
             track_id = confirmed[0].track_id
 
-            runner.operator_intents.command(
+            await runner.operator_intents.command(
                 OperatorCommand(
                     kind=CommandKind.LOCK,
                     track_id=track_id,
@@ -172,7 +172,7 @@ async def _command_when_tracked(
                 ),
                 tracks,
             )
-            runner.operator_intents.command(
+            await runner.operator_intents.command(
                 OperatorCommand(
                     kind=CommandKind.ENGAGE,
                     track_id=track_id,

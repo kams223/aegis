@@ -277,13 +277,21 @@ class SimulationRunner:
 
         self.components = build_system(self.config)
 
-        # the controller must not fly into ground the survey can see
+        # the controllers must not fly into ground the survey can see
         if self.terrain is not None:
             controller = self.components.interceptor_controller
             controller.terrain = self.terrain
             controller.safety_margin_m = (
                 self.config.terrain.safety_margin_m
             )
+
+            sentinel = self.components.sentinel_controller
+
+            if sentinel is not None:
+                sentinel.terrain = self.terrain
+                sentinel.safety_margin_m = (
+                    self.config.terrain.safety_margin_m
+                )
         self._register_scenario_assets()
 
         self.runtime = AegisRuntime(self.config)

@@ -95,22 +95,32 @@ class MultiSiteService:
 
         return getattr(service, method)(*args, **kwargs)
 
-    def investigate(self, site_id: str, track_id: str, **kwargs):
-        return self._delegate(
-            site_id, "investigate", track_id, **kwargs
+    async def investigate(
+        self, site_id: str, track_id: str, **kwargs
+    ):
+        return await self.service(site_id).investigate(
+            track_id, **kwargs
         )
 
-    def lock(self, site_id: str, track_id: str, **kwargs):
-        return self._delegate(site_id, "lock", track_id, **kwargs)
+    async def lock(self, site_id: str, track_id: str, **kwargs):
+        return await self.service(site_id).lock(
+            track_id, **kwargs
+        )
 
-    def unlock(self, site_id: str, track_id: str, **kwargs):
-        return self._delegate(site_id, "unlock", track_id, **kwargs)
+    async def unlock(self, site_id: str, track_id: str, **kwargs):
+        return await self.service(site_id).unlock(
+            track_id, **kwargs
+        )
 
-    def engage(self, site_id: str, track_id: str, **kwargs):
-        return self._delegate(site_id, "engage", track_id, **kwargs)
+    async def engage(self, site_id: str, track_id: str, **kwargs):
+        return await self.service(site_id).engage(
+            track_id, **kwargs
+        )
 
-    def clear(self, site_id: str, track_id: str, **kwargs):
-        return self._delegate(site_id, "clear", track_id, **kwargs)
+    async def clear(self, site_id: str, track_id: str, **kwargs):
+        return await self.service(site_id).clear(
+            track_id, **kwargs
+        )
 
     def approve(self, site_id: str, engagement_id: str, **kwargs):
         return self._delegate(

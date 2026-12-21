@@ -197,7 +197,7 @@ class SimulationDemo:
             t.threat_score = a.threat_score
             t.threat_level = a.threat_level
 
-        self.engagement_cb.process_cycle(
+        await self.engagement_cb.process_cycle(
             list(self.track_manager.get_active_tracks()),
             self.fleet.all_drones,
         )
