@@ -282,8 +282,14 @@ class SimulationRunner:
 
         self.components = build_system(self.config)
 
+        self._configured_observer = (
+            self.components.sentinel_controller.onboard_observer
+            if self.components.sentinel_controller is not None
+            else None
+        )
+
         # simulated sentinels get a camera source unless a real gimbal
-        # observer was supplied explicitly
+        # observer was supplied explicitly or configured in onboarding
         self._wire_sentinel_observer()
 
         # the controllers must not fly into ground the survey can see
@@ -349,7 +355,9 @@ class SimulationRunner:
 
         if self.components.sentinel_controller is not None:
             self.components.sentinel_controller.set_onboard_observer(
-                observer or self._simulated_onboard_observer
+                observer
+                or self._configured_observer
+                or self._simulated_onboard_observer
             )
 
     # explicit alias for binding a gimbal camera source
@@ -362,7 +370,9 @@ class SimulationRunner:
             return
 
         sentinel.set_onboard_observer(
-            self._onboard_observer or self._simulated_onboard_observer
+            self._onboard_observer
+            or self._configured_observer
+            or self._simulated_onboard_observer
         )
 
     async def _simulated_onboard_observer(
@@ -967,10 +977,17 @@ class SimulationRunner:
             )
 
         try:
+            for pipeline in self.components.onboard_cameras.values():
+                pipeline.start()
+
             await self.runtime.run_for(duration)
 
         finally:
             await self.runtime.stop()
+
+            for pipeline in self.components.onboard_cameras.values():
+                await pipeline.stop()
+
             self.components.authority.drop_all("session end")
             for drone in self.components.drones.values():
                 await drone.disconnect()

@@ -11,6 +11,7 @@ import math
 import time
 import uuid
 from collections.abc import Sequence
+from typing import Any
 
 from aegis.core.pinhole import (
     DEFAULT_ONBOARD_INTRINSICS,
@@ -166,6 +167,7 @@ class AegisNativeDrone(DroneInterface):
             camera_intrinsics or DEFAULT_ONBOARD_INTRINSICS
         )
         self._edge_controller: EdgeTerminalController | None = None
+        self._onboard_camera: Any = None
 
         # background update task
         self._update_task: asyncio.Task[None] | None = None
@@ -390,6 +392,19 @@ class AegisNativeDrone(DroneInterface):
     def edge_controller(self) -> EdgeTerminalController | None:
         return self._edge_controller
 
+    @property
+    def onboard_camera(self) -> Any:
+        return self._onboard_camera
+
+    def bind_onboard_camera(self, pipeline: Any) -> None:
+        """Bind a live OnboardCameraPipeline to the 50 Hz edge loop."""
+
+        self._onboard_camera = pipeline
+
+        intrinsics = getattr(pipeline, "intrinsics", None)
+        if intrinsics is not None:
+            self._camera_intrinsics = intrinsics
+
     # ------------------------------------------------------------------
     # formation
     # ------------------------------------------------------------------
@@ -439,18 +454,29 @@ class AegisNativeDrone(DroneInterface):
             self._edge_controller.revoke_cue()
             return
 
-        pixel = self._target_pixel()
+        if self._onboard_camera is not None:
+            telemetry = await self.get_telemetry()
 
-        if pixel is None:
-            # no camera observation: do not keep flying a stale velocity
-            self._velocity_override = None
-            return
+            detection = self._onboard_camera.latest_detection()
+            if detection is not None:
+                self._edge_controller.ingest_pixel_detection(detection)
 
-        telemetry = await self.get_telemetry()
+            await self._edge_controller.tick(
+                telemetry, now_monotonic=now
+            )
+        else:
+            pixel = self._target_pixel()
 
-        await self._edge_controller.update(
-            pixel[0], pixel[1], now, telemetry
-        )
+            if pixel is None:
+                # no camera observation: do not keep flying a stale velocity
+                self._velocity_override = None
+                return
+
+            telemetry = await self.get_telemetry()
+
+            await self._edge_controller.update(
+                pixel[0], pixel[1], now, telemetry
+            )
 
         if self._edge_controller.state != "ACTIVE":
             self._terminal_cue = None

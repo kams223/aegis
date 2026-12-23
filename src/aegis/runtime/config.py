@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from aegis.core.coordinates import EnuOrigin, GeoPosition
+from aegis.core.pinhole import (
+    DEFAULT_ONBOARD_INTRINSICS,
+    PinholeIntrinsics,
+)
 from aegis.core.types import Capability, IffStatus
 from aegis.engagement.roe import ROEConfig
 from aegis.runtime.degradation import DegradationThresholds
@@ -156,6 +160,21 @@ class DroneConfig:
 
 
 @dataclass(frozen=True)
+class OnboardCameraConfig:
+    """One onboard camera bound to a vehicle in the fleet."""
+
+    drone_id: str
+    source: str
+    model_path: str = "yolo11n.pt"
+    intrinsics: PinholeIntrinsics = field(
+        default_factory=lambda: DEFAULT_ONBOARD_INTRINSICS
+    )
+    min_confidence: float = 0.45
+    max_age_s: float = 0.3
+    detector: str = "ultralytics"
+
+
+@dataclass(frozen=True)
 class FusionConfig:
     """Track-filter tuning."""
 
@@ -200,6 +219,12 @@ class SystemConfig:
     sensors: tuple[SensorConfig, ...] = ()
     drones: tuple[DroneConfig, ...] = ()
     geofences: tuple[AirspaceZone, ...] = ()
+
+    # Optional per-drone camera perception pipelines. Absent means no
+    # onboard camera is bound; existing configurations remain valid.
+    onboard_cameras: dict[str, OnboardCameraConfig] = field(
+        default_factory=dict
+    )
 
     # The volume friendly vehicles are authorised to fly in. Absent means
     # the failsafe containment check is disabled.
@@ -303,6 +328,9 @@ class SystemConfig:
             drones=tuple(
                 _parse_drone(entry, f"fleet[{index}]")
                 for index, entry in enumerate(drone_entries)
+            ),
+            onboard_cameras=_parse_onboard_cameras(
+                raw.get("onboard_cameras")
             ),
             geofences=tuple(
                 _parse_zone(entry, f"geofences[{index}]")
@@ -439,6 +467,13 @@ class SystemConfig:
 
         if len(set(drone_ids)) != len(drone_ids):
             _fail("fleet", "drone_id values must be unique")
+
+        for drone_id in self.onboard_cameras:
+            if drone_id not in drone_ids:
+                _fail(
+                    f"onboard_cameras.{drone_id}",
+                    "must reference a vehicle in fleet",
+                )
 
         for name, value in (
             ("fusion_rate_hz", self.fusion_rate_hz),
@@ -693,6 +728,108 @@ def _parse_drone(raw: Any, path: str) -> DroneConfig:
         iff_secret=iff.get("secret"),
         params=params,
     )
+
+
+def _parse_onboard_cameras(
+    raw: Any,
+) -> dict[str, OnboardCameraConfig]:
+    if raw is None:
+        return {}
+
+    if not isinstance(raw, dict):
+        _fail("onboard_cameras", "must be an object")
+
+    cameras: dict[str, OnboardCameraConfig] = {}
+
+    for drone_id, entry in raw.items():
+        path = f"onboard_cameras.{drone_id}"
+
+        if not isinstance(drone_id, str) or not drone_id.strip():
+            _fail(path, "drone id must be a non-empty string")
+
+        if not isinstance(entry, dict):
+            _fail(path, "must be an object")
+
+        source = entry.get("source")
+
+        if isinstance(source, bool) or not isinstance(
+            source, (str, int)
+        ):
+            _fail(
+                f"{path}.source",
+                "must be a non-empty string or an integer index",
+            )
+
+        if isinstance(source, str) and not source.strip():
+            _fail(f"{path}.source", "must be a non-empty string")
+
+        raw_intrinsics = entry.get("intrinsics")
+
+        if raw_intrinsics is None:
+            intrinsics = DEFAULT_ONBOARD_INTRINSICS
+        elif not isinstance(raw_intrinsics, dict):
+            _fail(f"{path}.intrinsics", "must be an object")
+        else:
+            try:
+                intrinsics = PinholeIntrinsics(
+                    fx=_number(
+                        raw_intrinsics.get("fx"),
+                        f"{path}.intrinsics.fx",
+                    ),
+                    fy=_number(
+                        raw_intrinsics.get("fy"),
+                        f"{path}.intrinsics.fy",
+                    ),
+                    cx=_number(
+                        raw_intrinsics.get("cx"),
+                        f"{path}.intrinsics.cx",
+                    ),
+                    cy=_number(
+                        raw_intrinsics.get("cy"),
+                        f"{path}.intrinsics.cy",
+                    ),
+                )
+            except ValueError as error:
+                raise ValueError(
+                    f"{path}.intrinsics: {error}"
+                ) from error
+
+        min_confidence = _number(
+            entry.get("min_confidence", 0.45),
+            f"{path}.min_confidence",
+        )
+
+        if not 0.0 <= min_confidence <= 1.0:
+            _fail(
+                f"{path}.min_confidence",
+                "must be between 0 and 1",
+            )
+
+        max_age_s = _number(
+            entry.get("max_age_s", 0.3),
+            f"{path}.max_age_s",
+        )
+
+        if max_age_s <= 0.0:
+            _fail(f"{path}.max_age_s", "must be positive")
+
+        cameras[drone_id] = OnboardCameraConfig(
+            drone_id=drone_id,
+            source=str(source),
+            model_path=_text(
+                entry.get("model_path", "yolo11n.pt"),
+                f"{path}.model_path",
+            ),
+            intrinsics=intrinsics,
+            min_confidence=min_confidence,
+            max_age_s=max_age_s,
+            detector=_text(
+                entry.get("detector", "ultralytics"),
+                f"{path}.detector",
+            ),
+        )
+
+    return cameras
 
 
 def _parse_zone(

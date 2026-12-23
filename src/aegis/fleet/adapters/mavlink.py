@@ -30,7 +30,7 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from aegis.core.types import (
     Capability,
@@ -392,6 +392,7 @@ class MAVLinkDrone(DroneInterface):
         self._target_id: str | None = None
         self._offboard = False
         self._terminal_cue: TerminalPursuitCue | None = None
+        self._onboard_camera: Any = None
 
         # baseline for the plausibility check: a local position is only
         # meaningful once the estimator has converged
@@ -691,6 +692,17 @@ class MAVLinkDrone(DroneInterface):
     @property
     def terminal_cue(self) -> TerminalPursuitCue | None:
         return self._terminal_cue
+
+    @property
+    def onboard_camera(self) -> Any:
+        """The camera pipeline exposed for this vehicle's edge controller."""
+
+        return self._onboard_camera
+
+    def bind_onboard_camera(self, pipeline: Any) -> None:
+        """Attach the configured onboard camera pipeline."""
+
+        self._onboard_camera = pipeline
 
     async def abort(self) -> None:
         """Stop where you are: command the current position as a hold."""

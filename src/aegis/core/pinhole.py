@@ -59,3 +59,142 @@ def image_point_to_camera_ray(
     x, y, z = x / scale, y / scale, 1.0 / scale
     length = math.hypot(x, y, z)
     return x / length, y / length, z / length
+
+
+# ---------------------------------------------------------------------------
+# optical <-> ENU attitude transforms (shared by Sentinel and interceptor)
+# ---------------------------------------------------------------------------
+
+Vector = tuple[float, float, float]
+
+
+def _unit(vector: Vector) -> Vector:
+    length = math.sqrt(
+        vector[0] * vector[0]
+        + vector[1] * vector[1]
+        + vector[2] * vector[2]
+    )
+
+    if length <= 1e-12:
+        raise ValueError("cannot normalise a zero-length vector")
+
+    return (
+        vector[0] / length,
+        vector[1] / length,
+        vector[2] / length,
+    )
+
+
+def _dot(a: Vector, b: Vector) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a: Vector, b: Vector) -> Vector:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _body_basis(
+    *,
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+) -> tuple[Vector, Vector, Vector]:
+    """Return (optical-right, optical-down, optical-forward) in ENU.
+
+    Optical axes are +x right, +y down, +z forward. Conventions match
+    ``DroneTelemetry`` and the native flight model: heading is degrees
+    counter-clockwise from +x (east), positive pitch is nose-down/forward
+    tilt and positive roll is right-side-down.
+    """
+
+    heading = math.radians(heading_deg)
+    pitch = math.radians(pitch_deg)
+    roll = math.radians(roll_deg)
+
+    forward0: Vector = (
+        math.cos(heading),
+        math.sin(heading),
+        0.0,
+    )
+    right0: Vector = (
+        math.sin(heading),
+        -math.cos(heading),
+        0.0,
+    )
+    down0: Vector = (0.0, 0.0, -1.0)
+
+    # pitch about the right axis (positive = nose down)
+    forward1 = tuple(
+        math.cos(pitch) * forward0[i]
+        + math.sin(pitch) * down0[i]
+        for i in range(3)
+    )
+    down1 = tuple(
+        -math.sin(pitch) * forward0[i]
+        + math.cos(pitch) * down0[i]
+        for i in range(3)
+    )
+
+    # roll about the forward axis (positive = right side down)
+    right2 = tuple(
+        math.cos(roll) * right0[i]
+        + math.sin(roll) * down1[i]
+        for i in range(3)
+    )
+    down2 = tuple(
+        -math.sin(roll) * right0[i]
+        + math.cos(roll) * down1[i]
+        for i in range(3)
+    )
+
+    return right2, down2, forward1
+
+
+def optical_to_enu(
+    ray: Vector,
+    *,
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+) -> Vector:
+    """Rotate an optical-frame ray (+X right, +Y down, +Z forward) to ENU."""
+
+    right, down, forward = _body_basis(
+        roll_deg=roll_deg,
+        pitch_deg=pitch_deg,
+        heading_deg=heading_deg,
+    )
+    x, y, z = ray
+    return _unit(
+        (
+            x * right[0] + y * down[0] + z * forward[0],
+            x * right[1] + y * down[1] + z * forward[1],
+            x * right[2] + y * down[2] + z * forward[2],
+        )
+    )
+
+
+def enu_to_optical(
+    ray: Vector,
+    *,
+    roll_deg: float,
+    pitch_deg: float,
+    heading_deg: float,
+) -> Vector:
+    """Project an ENU direction into optical (+X right, +Y down, +Z forward)."""
+
+    right, down, forward = _body_basis(
+        roll_deg=roll_deg,
+        pitch_deg=pitch_deg,
+        heading_deg=heading_deg,
+    )
+    direction = _unit(ray)
+    return (
+        _dot(direction, right),
+        _dot(direction, down),
+        _dot(direction, forward),
+    )

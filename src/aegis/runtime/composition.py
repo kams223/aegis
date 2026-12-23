@@ -12,6 +12,7 @@ from its autonomy mode, and a deployed service will do the same.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,9 @@ from aegis.fusion.track_manager import TrackManager
 from aegis.fusion.transforms import SensorExtrinsics
 from aegis.iff.classifier import IffClassifier
 from aegis.iff.registry import FriendlyRegistry
+from aegis.perception import detector as detector_module
+from aegis.perception.detector import build_detector
+from aegis.perception.onboard_camera import OnboardCameraPipeline
 from aegis.runtime.config import DroneConfig, SensorConfig, SystemConfig
 from aegis.sensors.base import SensorAdapter
 from aegis.sensors.ground.acoustic import SimulatedAcousticArray
@@ -66,6 +70,19 @@ ROLE_TO_DRONE_ROLE = {
     "third_party": DroneRole.THIRD_PARTY,
 }
 
+logger = logging.getLogger(__name__)
+
+_DEFAULT_BUILD_DETECTOR = build_detector
+
+
+def _resolve_detector_factory():
+    """Honour test/production patches to either detector-factory import."""
+
+    if build_detector is not _DEFAULT_BUILD_DETECTOR:
+        return build_detector
+
+    return detector_module.build_detector
+
 
 @dataclass
 class SystemComponents:
@@ -94,6 +111,9 @@ class SystemComponents:
 
     sentinel_controller: SentinelController | None = None
     interceptor_controller: InterceptorController | None = None
+    onboard_cameras: dict[str, OnboardCameraPipeline] = field(
+        default_factory=dict
+    )
 
     engagements: EngagementManager | None = None
     assigner: TaskAssigner | None = None
@@ -108,6 +128,14 @@ class SystemComponents:
         """Alias for ``engagements`` used by controller wiring."""
 
         return self.engagements
+
+    @property
+    def onboard_camera_pipelines(
+        self,
+    ) -> dict[str, OnboardCameraPipeline]:
+        """Alias exposing the per-drone camera pipelines."""
+
+        return self.onboard_cameras
 
     def drones_by_role(
         self, role: DroneRole
@@ -496,6 +524,48 @@ def build_drone(
     return drone
 
 
+def _build_onboard_cameras(
+    config: SystemConfig,
+) -> dict[str, OnboardCameraPipeline]:
+    """Instantiate configured camera pipelines without opening devices."""
+
+    if not config.onboard_cameras:
+        return {}
+
+    factory = _resolve_detector_factory()
+    pipelines: dict[str, OnboardCameraPipeline] = {}
+
+    for drone_id, camera in config.onboard_cameras.items():
+        try:
+            detector = factory(
+                camera.detector,
+                model=camera.model_path,
+                confidence=camera.min_confidence,
+            )
+        except ImportError:
+            # Keep the composition runnable in installations without the
+            # optional model framework; the pipeline simply detects nothing
+            # until a real detector is available.
+            logger.warning(
+                "onboard camera for %s: detector %r unavailable; "
+                "falling back to the stub detector",
+                drone_id,
+                camera.detector,
+            )
+            detector = factory("stub")
+
+        pipelines[drone_id] = OnboardCameraPipeline(
+            detector,
+            source=camera.source,
+            intrinsics=camera.intrinsics,
+            sensor_id=f"{drone_id}_gimbal",
+            min_confidence=camera.min_confidence,
+            max_age_s=camera.max_age_s,
+        )
+
+    return pipelines
+
+
 def build_system(config: SystemConfig) -> SystemComponents:
     """Wire the complete data plane from configuration."""
 
@@ -593,6 +663,47 @@ def build_system(config: SystemConfig) -> SystemComponents:
         engagement_manager=engagements,
     )
 
+    onboard_cameras = _build_onboard_cameras(config)
+
+    if onboard_cameras:
+        sentinel_camera_ids = {
+            drone_spec.drone_id
+            for drone_spec in config.drones
+            if drone_spec.role == "sentinel"
+            and drone_spec.drone_id in onboard_cameras
+        }
+
+        if sentinel_camera_ids:
+            sentinel_observers = {
+                drone_id: onboard_cameras[
+                    drone_id
+                ].as_sentinel_observer(f"{drone_id}_gimbal")
+                for drone_id in sentinel_camera_ids
+            }
+
+            async def sentinel_observer(
+                drone_id, telemetry, track
+            ):
+                observer = sentinel_observers.get(drone_id)
+
+                if observer is None:
+                    return None
+
+                return await observer(drone_id, telemetry, track)
+
+            sentinel_controller.set_onboard_observer(
+                sentinel_observer
+            )
+
+        # Native vehicles run the edge loop in-process; the exposed map
+        # also lets an external MAVLink companion consume its pipeline.
+        for drone_id, pipeline in onboard_cameras.items():
+            drone = fleet.get(drone_id)
+            bind = getattr(drone, "bind_onboard_camera", None)
+
+            if callable(bind):
+                bind(pipeline)
+
     return SystemComponents(
         config=config,
         registry=registry,
@@ -609,6 +720,7 @@ def build_system(config: SystemConfig) -> SystemComponents:
         sensor_configs=sensor_configs,
         sentinel_controller=sentinel_controller,
         interceptor_controller=interceptor_controller,
+        onboard_cameras=onboard_cameras,
         engagements=engagements,
         assigner=TaskAssigner(fleet, authority),
         selector=CountermeasureSelector(),
