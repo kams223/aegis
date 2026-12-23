@@ -30,6 +30,7 @@ from aegis.fleet.adapters.mavlink import (
     PX4_CUSTOM_MAIN_MODE_OFFBOARD,
     enu_to_ned,
     ned_to_enu,
+    open_mavlink_connection,
 )
 
 logger = logging.getLogger(__name__)
@@ -193,8 +194,10 @@ class PyMavlinkEdgeLink:
             if mavutil_module is None:
                 from pymavlink import mavutil as mavutil_module
 
-            mav = mavutil_module.mavlink_connection(
-                connection, source_system=source_system
+            mav = open_mavlink_connection(
+                connection,
+                source_system=source_system,
+                mavutil_module=mavutil_module,
             )
 
         self._mav = mav

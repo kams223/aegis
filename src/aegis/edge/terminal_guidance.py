@@ -438,11 +438,17 @@ class EdgeTerminalController:
         )
 
         # terrain floor: never let the integrated vertical step go below
-        # the cue's minimum altitude
+        # the cue's minimum altitude, but never exceed the declared
+        # vertical speed limit to enforce it either.  A vehicle far below
+        # the floor climbs at the bounded maximum instead of receiving a
+        # teleport-sized vertical command.
         if telemetry.z + vz * dt < self._cue.min_altitude_enu:
-            vz = max(
-                0.0,
-                (self._cue.min_altitude_enu - telemetry.z) / dt,
+            vz = min(
+                self._max_vertical_speed,
+                max(
+                    0.0,
+                    (self._cue.min_altitude_enu - telemetry.z) / dt,
+                ),
             )
 
         self._prev_timestamp = now

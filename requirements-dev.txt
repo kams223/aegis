@@ -1,5 +1,6 @@
 fastapi
 httpx
 numpy
+pymavlink
 pytest>=9.0,<10.0
 pytest-asyncio>=1.0

@@ -536,6 +536,12 @@ def _build_onboard_cameras(
     pipelines: dict[str, OnboardCameraPipeline] = {}
 
     for drone_id, camera in config.onboard_cameras.items():
+        if camera.source.strip().lower() == "none":
+            # The calibration entry is metadata for an external edge
+            # process (the launcher passes it to the companion daemon);
+            # this C2 process should not open or publish a camera.
+            continue
+
         try:
             detector = factory(
                 camera.detector,

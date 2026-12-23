@@ -66,6 +66,51 @@ PX4_CUSTOM_MAIN_MODE_OFFBOARD = 6
 DEFAULT_CONNECTION = "udp:127.0.0.1:14540"
 
 
+def open_mavlink_connection(
+    connection: str,
+    *,
+    source_system: int,
+    mavutil_module: Any | None = None,
+):
+    """Open a pymavlink connection with local-SITL-safe UDP semantics.
+
+    ``udp:host:port`` is a client endpoint (the legacy ``udpin:`` spelling
+    remains the listening form).  On Windows pymavlink
+    normally binds a UDP output socket to the *destination* port, which
+    prevents C2 and a companion computer from sharing one simulated PX4
+    endpoint.  For UDP output links we let the socket take an ephemeral
+    local port instead.
+    """
+
+    if mavutil_module is None:
+        from pymavlink import mavutil as mavutil_module
+
+    options: dict[str, Any] = {}
+
+    if connection.startswith("udp:"):
+        options["input"] = False
+
+    patched_platform = False
+    real_system = None
+
+    if connection.startswith(("udp:", "udpout:")):
+        import platform
+
+        real_system = platform.system
+
+        if real_system() == "Windows":
+            platform.system = lambda: "Linux"  # type: ignore[assignment]
+            patched_platform = True
+
+    try:
+        return mavutil_module.mavlink_connection(
+            connection, source_system=source_system, **options
+        )
+    finally:
+        if patched_platform:
+            platform.system = real_system  # type: ignore[assignment]
+
+
 # ---------------------------------------------------------------------------
 # frames
 # ---------------------------------------------------------------------------
@@ -160,8 +205,10 @@ class PyMavlinkLink:
         from pymavlink import mavutil
 
         self._mavutil = mavutil
-        self._mav = mavutil.mavlink_connection(
-            connection, source_system=source_system
+        self._mav = open_mavlink_connection(
+            connection,
+            source_system=source_system,
+            mavutil_module=mavutil,
         )
         self.target_system = target_system
         self.target_component = target_component
@@ -816,7 +863,8 @@ class MAVLinkDrone(DroneInterface):
             raise ConnectionError(
                 f"{self._drone_id}: position untrusted "
                 f"({implied:.0f} m/s implied over "
-                f"{elapsed * 1000:.0f} ms)"
+                f"{elapsed * 1000:.0f} ms, "
+                f"{self._last_position} -> {position})"
             )
 
         self._last_position = position

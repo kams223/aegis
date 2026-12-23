@@ -35,6 +35,9 @@ from aegis.core.coordinates import (  # noqa: E402
     GeoPosition,
     geo_to_enu,
 )
+from aegis.fleet.adapters.mavlink import (  # noqa: E402
+    open_mavlink_connection,
+)
 
 DEFAULT_ORIGIN = "47.397742,8.545594,488.0"
 DEFAULT_CONFIG = "configs/camera-only.json"
@@ -121,9 +124,16 @@ def records_for(
 
 def load_calibrations(path: str) -> dict[str, dict]:
     document = json.loads(Path(path).read_text(encoding="utf-8"))
-    params = document["sensors"][0]["params"]
+    for sensor in document["sensors"]:
+        if sensor.get("adapter") != "stereo_camera":
+            continue
 
-    return {"left": params["left"], "right": params["right"]}
+        params = sensor["params"]
+        return {"left": params["left"], "right": params["right"]}
+
+    raise ValueError(
+        f"{path}: no stereo_camera sensor found for the camera bridge"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -179,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     connections = [
-        mavutil.mavlink_connection(endpoint, source_system=254)
+        open_mavlink_connection(endpoint, source_system=254)
         for endpoint in arguments.hostiles
     ]
 

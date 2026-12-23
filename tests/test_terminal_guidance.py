@@ -578,7 +578,7 @@ async def test_edge_pn_responds_to_los_rate_and_enforces_floor():
         320.0, 240.0, 2.02, _telemetry(z=50.0)
     )
     assert low is not None
-    assert low[2] > 0.0
+    assert 0.0 < low[2] <= 8.0
 
 
 # ---------------------------------------------------------------------------

@@ -1,11 +1,12 @@
 # Configurations
 
-Four configurations ship, and they are not interchangeable.
+Five configurations ship, and they are not interchangeable.
 
 | File | Purpose | Passes `--preflight`? |
 |---|---|---|
 | `runtime.json` | Simulator default: three sensors, two simulated vehicles | **No** — declares no operating volume |
 | `sitl.json` | PX4 SITL: two MAVLink vehicles, small operating volume | Yes |
+| `sitl-full.json` | Multi-vehicle SITL: sentinel/interceptor, bridges, terrain | Yes |
 | `site.example.json` | Template for a real site | Yes |
 | `edge-companion.json` | Example standalone companion-computer edge profile | Not applicable |
 

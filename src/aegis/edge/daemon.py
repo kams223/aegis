@@ -37,6 +37,7 @@ from aegis.perception.onboard_camera import (
     OnboardCameraPipeline,
     PixelDetection,
 )
+from aegis.perception.simulated_camera import SimulatedOnboardCamera
 
 logger = logging.getLogger(__name__)
 
@@ -720,6 +721,15 @@ class EdgeCompanionDaemon:
             # never command OFFBOARD without a visual source.
             return
 
+        context_setter = getattr(self.pipeline, "set_context", None)
+        if callable(context_setter):
+            try:
+                context_setter(telemetry, self.edge.cue)
+            except Exception as error:  # noqa: BLE001 - fail closed
+                logger.exception("failed to update camera context")
+                self._halt(f"camera pipeline failed: {error}")
+                return
+
         pipeline_error = self._pipeline_error()
         if pipeline_error is not None:
             self._halt(f"camera pipeline error: {pipeline_error}")
@@ -818,11 +828,27 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--target-system",
+        type=int,
+        default=1,
+        help=(
+            "PX4 MAVLink target system id (default: %(default)s; use 2 "
+            "for the second SITL instance)"
+        ),
+    )
+    parser.add_argument(
+        "--target-component",
+        type=int,
+        default=1,
+        help="PX4 MAVLink target component id (default: %(default)s)",
+    )
+    parser.add_argument(
         "--camera",
         default="none",
         help=(
             "camera URL, USB index or video path; 'none' selects passive "
-            "cue-only mode (default: %(default)s)"
+            "cue-only mode; 'simulated' uses a truth-based synthetic "
+            "camera for SITL (default: %(default)s)"
         ),
     )
     parser.add_argument(
@@ -925,7 +951,9 @@ def build_daemon(
 
     pipeline: OnboardCameraPipeline | None = None
 
-    if camera.lower() != "none":
+    if camera.lower() in ("simulated", "sim"):
+        pipeline = SimulatedOnboardCamera(intrinsics)
+    elif camera.lower() != "none":
         detector = _build_detector(getattr(arguments, "model", None))
         pipeline = OnboardCameraPipeline(
             detector,
@@ -940,7 +968,11 @@ def build_daemon(
     link = PyMavlinkEdgeLink(
         getattr(
             arguments, "mavlink", DEFAULT_EDGE_CONNECTION
-        )
+        ),
+        target_system=getattr(arguments, "target_system", 1),
+        target_component=getattr(
+            arguments, "target_component", 1
+        ),
     )
 
     return EdgeCompanionDaemon(

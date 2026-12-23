@@ -118,6 +118,10 @@ class InterceptorController:
             self._authority is not None
             and not self._authority.is_commandable(drone_id)
         ):
+            logger.warning(
+                "%s: terminal guidance aborted (authority lost)",
+                drone_id,
+            )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
             await self._revoke(drone_id, drone)
             return
@@ -137,6 +141,10 @@ class InterceptorController:
         target_id = task.target_id
 
         if target_id is None:
+            logger.warning(
+                "%s: terminal guidance aborted (task has no target)",
+                drone_id,
+            )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
             await self._revoke(drone_id, drone)
             self._fleet.clear_task(drone_id)
@@ -145,6 +153,11 @@ class InterceptorController:
         track = tracks.get(target_id)
 
         if track is None:
+            logger.warning(
+                "%s: terminal guidance aborted (target %s missing)",
+                drone_id,
+                target_id,
+            )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
             await self._revoke(drone_id, drone)
             self._fleet.clear_task(drone_id)
@@ -156,6 +169,12 @@ class InterceptorController:
         ):
             # a coasting or lost track is not a thing to hand off to an
             # onboard terminal loop
+            logger.warning(
+                "%s: terminal guidance aborted (target %s is %s)",
+                drone_id,
+                target_id,
+                track.status.value,
+            )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
             await self._revoke(drone_id, drone)
             return
@@ -169,6 +188,12 @@ class InterceptorController:
                 EngagementState.QUEUED,
                 EngagementState.AWAITING_HUMAN,
             ):
+                logger.debug(
+                    "%s: terminal guidance holding (engagement %s is %s)",
+                    drone_id,
+                    record.engagement_id if record else "missing",
+                    record.state.value if record else "missing",
+                )
                 self._guidance_phase[drone_id] = GuidancePhase.ABORTED
                 await self._revoke(drone_id, drone)
                 await self._hold(drone)
@@ -179,6 +204,12 @@ class InterceptorController:
                 EngagementState.FAILED,
                 EngagementState.SUCCESS,
             ):
+                logger.warning(
+                    "%s: terminal guidance aborted (engagement %s is %s)",
+                    drone_id,
+                    record.engagement_id,
+                    record.state.value,
+                )
                 self._guidance_phase[drone_id] = GuidancePhase.ABORTED
                 await self._revoke(drone_id, drone)
                 self._fleet.clear_task(drone_id)
@@ -186,7 +217,12 @@ class InterceptorController:
 
         try:
             telemetry = await drone.get_telemetry()
-        except Exception:  # noqa: BLE001 - an unreadable vehicle holds
+        except Exception as error:  # noqa: BLE001 - an unreadable vehicle holds
+            logger.warning(
+                "%s: terminal guidance aborted (telemetry unavailable: %s)",
+                drone_id,
+                error,
+            )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
             await self._revoke(drone_id, drone)
             return
@@ -228,7 +264,7 @@ class InterceptorController:
             # the edge flies the last few metres; when it is inside the
             # terminal envelope the C2 executes the approved countermeasure
             if dist <= self._engagement_range:
-                await drone.engage_target(target_id, cm)
+                await self._engage(drone, target_id, cm)
                 track.engagement_state = EngagementState.SUCCESS
                 await self._revoke(drone_id, drone)
                 self._fleet.clear_task(drone_id)
@@ -255,7 +291,7 @@ class InterceptorController:
 
         if dist < self._engagement_range and not left_terminal:
             # engage!
-            await drone.engage_target(target_id, cm)
+            await self._engage(drone, target_id, cm)
             # in production: wait for kill confirmation
             track.engagement_state = EngagementState.SUCCESS
             self._fleet.clear_task(drone_id)
@@ -278,6 +314,30 @@ class InterceptorController:
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
+
+    async def _engage(
+        self,
+        drone: DroneInterface,
+        target_id: str,
+        countermeasure: CountermeasureType,
+    ) -> None:
+        """Execute or hand off the approved countermeasure.
+
+        Aegis itself never actuates an effector.  ``MAVLinkDrone`` raises
+        ``NotImplementedError`` at that product boundary; reaching the
+        engagement envelope still completes the terminal handoff and is
+        recorded as success, while the actual device remains external.
+        """
+
+        try:
+            await drone.engage_target(target_id, countermeasure)
+        except NotImplementedError:
+            logger.warning(
+                "%s: engagement envelope reached for %s; "
+                "handed off at the external effector boundary",
+                getattr(drone, "drone_id", "?"),
+                target_id,
+            )
 
     def _record_for(self, track_id: str):
         assert self._engagement_manager is not None
