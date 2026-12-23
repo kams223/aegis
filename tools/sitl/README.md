@@ -42,7 +42,12 @@ and unsets `DISPLAY`.
 
 The launcher starts, in order:
 
-- three PX4 instances at poses `(0,0,0)`, `(15,0,0)`, and `(30,0,0)`;
+- `sentinel_1` first, without `PX4_GZ_STANDALONE`, so it owns the single
+  Gazebo server;
+- `interceptor_1` and `hostile_1` with `PX4_GZ_STANDALONE=1`, each after
+  `--gz-boot-delay` seconds, so they join the running Gazebo world;
+- a passive MAVLink heartbeat check on ports `14540`/`14541`/`14542`,
+  bounded by `--heartbeat-timeout` (default `45` seconds);
 - `camera_bridge.py` and `radar_bridge.py` for the ground sensors;
 - `fly_hostiles.py`, which flies `hostile_1` inbound;
 - `python -m aegis.edge` as the interceptor companion daemon;
@@ -52,14 +57,19 @@ Useful flags:
 
 ```bash
 python tools/sitl/launch_multi_sitl.py --dry-run --headless
+python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" \
+    --gz-boot-delay 8 --heartbeat-timeout 60
 python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" --camera-only
 ```
 
-`--dry-run` prints the full command plan and port mapping without
-starting anything. `--camera-only` omits the radar bridge. The default
-edge camera source for this SITL launch is `simulated` (a truth-based
-optical projection); set `--edge-camera` to a real camera URL or `none`
-for passive cue-only mode.
+`--dry-run` prints the full command plan, Gazebo joiner environment, and
+port mapping without starting anything. `--gz-boot-delay` (default `5`
+seconds) spaces the standalone Gazebo joiners. `--heartbeat-timeout`
+(default `45` seconds) aborts startup before bridges or the runtime are
+launched if any PX4 endpoint never emits a MAVLink `HEARTBEAT`.
+`--camera-only` omits the radar bridge. The default edge camera source for
+this SITL launch is `simulated` (a truth-based optical projection); set
+`--edge-camera` to a real camera URL or `none` for passive cue-only mode.
 
 `configs/sitl-full.json` keeps the `600,600,320,240` calibration for both
 vehicles in its `onboard_cameras` metadata with `source: "none"`. The C2

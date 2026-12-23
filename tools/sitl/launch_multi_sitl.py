@@ -21,8 +21,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "src") not in sys.path:
@@ -118,6 +120,7 @@ def _px4_environment(
     model: str,
     pose: str,
     headless: bool,
+    standalone: bool = False,
 ) -> dict[str, str]:
     environment = _python_environment()
     environment["PX4_DIR"] = str(px4_dir)
@@ -134,12 +137,131 @@ def _px4_environment(
         "GZ_PARTITION", f"aegis-sitl-{os.getpid()}"
     )
 
+    if standalone:
+        # Subsequent instances join the Gazebo server started by
+        # sentinel_1 instead of racing to launch another gz sim server.
+        environment["PX4_GZ_STANDALONE"] = "1"
+    else:
+        environment.pop("PX4_GZ_STANDALONE", None)
+
     if headless:
         environment["HEADLESS"] = "1"
     else:
         environment.pop("HEADLESS", None)
 
     return environment
+
+
+def _open_heartbeat_listener(port: int) -> Any:
+    """Bind a temporary passive listener for one PX4 MAVLink endpoint."""
+
+    try:
+        from pymavlink import mavutil
+    except ImportError as error:  # pragma: no cover - dependency error
+        raise RuntimeError(
+            "pymavlink is required for the MAVLink heartbeat readiness "
+            "barrier: pip install pymavlink"
+        ) from error
+
+    return mavutil.mavlink_connection(
+        f"udpin:127.0.0.1:{port}", source_system=254
+    )
+
+
+def _wait_for_heartbeats(
+    ports: Sequence[int],
+    *,
+    timeout_s: float,
+    stop_event: threading.Event | None = None,
+    process_check: Callable[[], str | None] | None = None,
+    poll_interval_s: float = 0.05,
+    listener_factory: Callable[[int], Any] | None = None,
+) -> list[int]:
+    """Wait for one MAVLink HEARTBEAT from every PX4 UDP endpoint.
+
+    The listeners are passive (they do not send a GCS heartbeat) and are
+    always closed before returning so the runtime, edge daemon, and hostile
+    driver can take over the ports.
+    """
+
+    port_list = list(ports)
+    if not port_list:
+        return []
+
+    factory = listener_factory or _open_heartbeat_listener
+    connections: dict[int, Any] = {}
+    pending = set(port_list)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+    print(
+        f"[launcher] waiting for MAVLink heartbeats on UDP "
+        f"{port_list} (timeout {timeout_s:g}s)",
+        flush=True,
+    )
+
+    try:
+        for port in port_list:
+            try:
+                connections[port] = factory(port)
+            except Exception as error:  # noqa: BLE001 - report bind errors
+                raise RuntimeError(
+                    f"could not open passive MAVLink listener on UDP "
+                    f"{port}: {error}"
+                ) from error
+
+        while pending:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError(
+                    "startup interrupted while waiting for PX4 heartbeats"
+                )
+
+            if process_check is not None:
+                problem = process_check()
+                if problem:
+                    raise RuntimeError(problem)
+
+            for port in list(pending):
+                message = connections[port].recv_match(
+                    type="HEARTBEAT", blocking=False
+                )
+                if message is None:
+                    continue
+
+                pending.remove(port)
+                print(
+                    f"[launcher] MAVLink heartbeat received on UDP {port}",
+                    flush=True,
+                )
+
+            if not pending:
+                break
+
+            now = time.monotonic()
+            if now >= deadline:
+                missing = ", ".join(str(port) for port in sorted(pending))
+                raise TimeoutError(
+                    f"timed out after {timeout_s:g}s waiting for "
+                    f"MAVLink HEARTBEAT on UDP {missing}"
+                )
+
+            if poll_interval_s > 0:
+                time.sleep(
+                    min(poll_interval_s, max(0.0, deadline - now))
+                )
+
+        print(
+            f"[launcher] all {len(port_list)} PX4 MAVLink endpoints "
+            "reported ready",
+            flush=True,
+        )
+        return port_list
+
+    finally:
+        for connection in connections.values():
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001 - cleanup best effort
+                pass
 
 
 def _validate_environment(
@@ -201,6 +323,7 @@ def _build_commands(
             model=arguments.model,
             pose=vehicle.pose,
             headless=arguments.headless,
+            standalone=vehicle.instance != 0,
         )
 
     commands["camera-bridge"] = [
@@ -352,8 +475,17 @@ def _cleanup(children: list[tuple[str, subprocess.Popen]]) -> None:
 def _print_plan(
     commands: dict[str, list[str]],
     environments: dict[str, dict[str, str]],
+    *,
+    gz_boot_delay: float | None = None,
+    heartbeat_timeout: float | None = None,
 ) -> None:
     print("Aegis multi-vehicle SITL plan")
+    if gz_boot_delay is not None:
+        print(f"  Gazebo stagger delay: {gz_boot_delay:g}s")
+    if heartbeat_timeout is not None:
+        print(
+            f"  MAVLink heartbeat timeout: {heartbeat_timeout:g}s"
+        )
     for name, command in commands.items():
         print(f"[{name}] {' '.join(command)}")
         if name in {vehicle.name for vehicle in VEHICLES}:
@@ -363,6 +495,8 @@ def _print_plan(
                 f"PX4_SYS_AUTOSTART={environment['PX4_SYS_AUTOSTART']} "
                 f"PX4_GZ_MODEL_POSE={environment['PX4_GZ_MODEL_POSE']} "
                 f"PX4_GZ_MODEL={environment['PX4_GZ_MODEL']} "
+                f"PX4_GZ_STANDALONE="
+                f"{environment.get('PX4_GZ_STANDALONE', '0')} "
                 f"HEADLESS={environment.get('HEADLESS', '0')}"
             )
 
@@ -398,6 +532,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the launch plan without spawning processes",
     )
     parser.add_argument(
+        "--gz-boot-delay",
+        type=float,
+        default=5.0,
+        metavar="SECONDS",
+        help=(
+            "delay before each standalone PX4/Gazebo joiner is started "
+            "(default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--heartbeat-timeout",
+        type=float,
+        default=45.0,
+        metavar="SECONDS",
+        help=(
+            "maximum wait for a MAVLink HEARTBEAT from all three PX4 "
+            "UDP endpoints before launching bridges/runtime "
+            "(default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
         "--camera-only",
         action="store_true",
         help="launch camera_bridge.py only (skip radar_bridge.py)",
@@ -427,6 +582,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
     arguments.px4_dir = arguments.px4_dir.expanduser()
+
+    if arguments.gz_boot_delay < 0:
+        print(
+            "--gz-boot-delay must be zero or positive",
+            file=sys.stderr,
+        )
+        return 2
+
+    if arguments.heartbeat_timeout < 0:
+        print(
+            "--heartbeat-timeout must be zero or positive",
+            file=sys.stderr,
+        )
+        return 2
 
     if not arguments.config.is_file():
         print(
@@ -467,7 +636,12 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if arguments.dry_run:
-        _print_plan(commands, environments)
+        _print_plan(
+            commands,
+            environments,
+            gz_boot_delay=arguments.gz_boot_delay,
+            heartbeat_timeout=arguments.heartbeat_timeout,
+        )
         return 0
 
     if not valid:
@@ -511,10 +685,15 @@ def main(argv: list[str] | None = None) -> int:
         for index, vehicle in enumerate(VEHICLES):
             if stop_event.is_set():
                 break
+
             _launch(vehicle.name)
-            delay = 5.0 if index == 0 else 3.0
-            if _wait(delay):
+
+            if index == len(VEHICLES) - 1:
+                continue
+
+            if _wait(arguments.gz_boot_delay):
                 break
+
             process = children[-1][1]
             if process.poll() is not None:
                 print(
@@ -523,6 +702,36 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+
+        if stop_event.is_set():
+            return 0
+
+        def _startup_process_problem() -> str | None:
+            for process_name, process in children:
+                code = process.poll()
+                if code is not None:
+                    return (
+                        f"{process_name} exited during startup with "
+                        f"code {code}"
+                    )
+            return None
+
+        try:
+            _wait_for_heartbeats(
+                [vehicle.port for vehicle in VEHICLES],
+                timeout_s=arguments.heartbeat_timeout,
+                stop_event=stop_event,
+                process_check=_startup_process_problem,
+            )
+        except (TimeoutError, RuntimeError, OSError, ImportError) as error:
+            print(
+                f"[launcher] PX4 readiness failed: {error}",
+                file=sys.stderr,
+            )
+            return 1
+
+        if stop_event.is_set():
+            return 0
 
         startup_order = [
             "camera-bridge",

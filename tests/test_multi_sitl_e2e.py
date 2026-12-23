@@ -64,6 +64,10 @@ def test_launcher_dry_run_lists_three_vehicles_and_roles(
         [
             "--dry-run",
             "--headless",
+            "--gz-boot-delay",
+            "1.5",
+            "--heartbeat-timeout",
+            "12",
             "--px4-dir",
             str(tmp_path / "missing-px4"),
         ]
@@ -71,7 +75,11 @@ def test_launcher_dry_run_lists_three_vehicles_and_roles(
 
     assert status == 0
     output = capsys.readouterr().out
+    assert "Gazebo stagger delay: 1.5s" in output
+    assert "MAVLink heartbeat timeout: 12s" in output
     assert "PX4_SYS_AUTOSTART=4001" in output
+    assert "PX4_GZ_STANDALONE=0" in output
+    assert output.count("PX4_GZ_STANDALONE=1") == 2
     for pose in ("PX4_GZ_MODEL_POSE=0,0,0", "PX4_GZ_MODEL_POSE=15,0,0",
                  "PX4_GZ_MODEL_POSE=30,0,0"):
         assert pose in output
@@ -80,6 +88,181 @@ def test_launcher_dry_run_lists_three_vehicles_and_roles(
         assert f"[{role}]" in output
     for port in ("14540", "14541", "14542"):
         assert port in output
+
+
+def test_launcher_barrier_defaults():
+    arguments = launch_multi_sitl.build_parser().parse_args([])
+
+    assert arguments.gz_boot_delay == pytest.approx(5.0)
+    assert arguments.heartbeat_timeout == pytest.approx(45.0)
+
+
+def test_joiners_are_explicit_gazebo_standalone_instances(tmp_path):
+    arguments = launch_multi_sitl.build_parser().parse_args(
+        [
+            "--px4-dir",
+            str(tmp_path / "missing-px4"),
+        ]
+    )
+    config = launch_multi_sitl._load_config(
+        launch_multi_sitl.DEFAULT_CONFIG
+    )
+    _, environments = launch_multi_sitl._build_commands(
+        arguments, config, tmp_path / "missing-px4" / "px4"
+    )
+
+    assert "PX4_GZ_STANDALONE" not in environments["sentinel_1"]
+    assert environments["interceptor_1"]["PX4_GZ_STANDALONE"] == "1"
+    assert environments["hostile_1"]["PX4_GZ_STANDALONE"] == "1"
+
+
+class _FakeHeartbeatConnection:
+    def __init__(self, *, ready: bool) -> None:
+        self._ready = ready
+        self.closed = False
+
+    def recv_match(self, *, type=None, blocking=False):
+        if self._ready:
+            self._ready = False
+            return object()
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_heartbeat_barrier_waits_for_all_and_closes_listeners():
+    connections = {}
+
+    def factory(port: int):
+        connection = _FakeHeartbeatConnection(ready=True)
+        connections[port] = connection
+        return connection
+
+    ready = launch_multi_sitl._wait_for_heartbeats(
+        [14540, 14541, 14542],
+        timeout_s=1.0,
+        poll_interval_s=0.001,
+        listener_factory=factory,
+    )
+
+    assert ready == [14540, 14541, 14542]
+    assert all(connection.closed for connection in connections.values())
+
+
+def test_heartbeat_barrier_timeout_closes_listeners():
+    connections = {}
+
+    def factory(port: int):
+        connection = _FakeHeartbeatConnection(ready=False)
+        connections[port] = connection
+        return connection
+
+    with pytest.raises(TimeoutError, match="MAVLink HEARTBEAT"):
+        launch_multi_sitl._wait_for_heartbeats(
+            [14540],
+            timeout_s=0.01,
+            poll_interval_s=0.001,
+            listener_factory=factory,
+        )
+
+    assert connections[14540].closed is True
+
+
+def test_launcher_does_not_start_bridges_before_heartbeat_barrier(
+    monkeypatch, tmp_path
+):
+    role_names = (
+        "sentinel_1",
+        "interceptor_1",
+        "hostile_1",
+        "camera-bridge",
+        "radar-bridge",
+        "fly-hostiles",
+        "aegis-edge",
+        "aegis-runtime",
+    )
+    commands = {name: [name] for name in role_names}
+    environments = {name: {} for name in role_names}
+    launched: list[list[str]] = []
+    barrier_launches: list[list[str]] = []
+
+    class FakeProcess:
+        def __init__(self, command, **kwargs) -> None:
+            self.command = command
+            self.pid = 12345
+            self.returncode = 0
+            launched.append(command)
+
+        def poll(self):
+            return 0 if len(launched) >= len(role_names) else None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            return None
+
+        def kill(self):
+            return None
+
+    def fake_wait_for_heartbeats(
+        ports, **kwargs
+    ) -> list[int]:
+        barrier_launches.append(list(launched))
+        return list(ports)
+
+    monkeypatch.setattr(
+        launch_multi_sitl,
+        "_load_config",
+        lambda path: {},
+    )
+    monkeypatch.setattr(
+        launch_multi_sitl,
+        "_validate_environment",
+        lambda **kwargs: (True, []),
+    )
+    monkeypatch.setattr(
+        launch_multi_sitl,
+        "_build_commands",
+        lambda *args, **kwargs: (commands, environments),
+    )
+    monkeypatch.setattr(
+        launch_multi_sitl,
+        "_wait_for_heartbeats",
+        fake_wait_for_heartbeats,
+    )
+    monkeypatch.setattr(
+        launch_multi_sitl.subprocess,
+        "Popen",
+        FakeProcess,
+    )
+    monkeypatch.setattr(
+        launch_multi_sitl.os,
+        "killpg",
+        lambda *args, **kwargs: None,
+        raising=False,
+    )
+
+    status = launch_multi_sitl.main(
+        [
+            "--px4-dir",
+            str(tmp_path / "missing-px4"),
+            "--gz-boot-delay",
+            "0",
+            "--heartbeat-timeout",
+            "1",
+        ]
+    )
+
+    assert status == 0
+    assert len(barrier_launches) == 1
+    assert [command[0] for command in barrier_launches[0]] == [
+        "sentinel_1",
+        "interceptor_1",
+        "hostile_1",
+    ]
+    assert len(launched) == len(role_names)
 
 
 async def test_multi_sitl_success_chain(tmp_path):
