@@ -7,6 +7,8 @@ pymavlink because the live UDP/MAVLink stack needs the protocol codec.
 
 from __future__ import annotations
 
+import json
+import socket
 import sys
 from pathlib import Path
 
@@ -86,8 +88,12 @@ def test_launcher_dry_run_lists_three_vehicles_and_roles(
     for role in ("camera-bridge", "radar-bridge", "fly-hostiles",
                  "aegis-edge", "aegis-runtime"):
         assert f"[{role}]" in output
-    for port in ("14540", "14541", "14542"):
+    for port in ("14540", "14541", "14542", "14640", "14641",
+                 "14642", "14643", "14644", "14645"):
         assert port in output
+    assert "MAVLink fanout 14541 -> 14641/14642" in output
+    assert "runtime fleet sentinel_1: udp:127.0.0.1:14640" in output
+    assert "runtime fleet interceptor_1: udp:127.0.0.1:14641" in output
 
 
 def test_launcher_barrier_defaults():
@@ -114,6 +120,148 @@ def test_joiners_are_explicit_gazebo_standalone_instances(tmp_path):
     assert "PX4_GZ_STANDALONE" not in environments["sentinel_1"]
     assert environments["interceptor_1"]["PX4_GZ_STANDALONE"] == "1"
     assert environments["hostile_1"]["PX4_GZ_STANDALONE"] == "1"
+
+
+def test_fanout_routes_cover_each_consumer_port():
+    assert launch_multi_sitl.FANOUT_ROUTES == {
+        14540: (14640,),
+        14541: (14641, 14642),
+        14542: (14643, 14644, 14645),
+    }
+
+
+def test_fanout_runtime_config_rewrites_fleet_connections(tmp_path):
+    config = launch_multi_sitl._load_config(
+        launch_multi_sitl.DEFAULT_CONFIG
+    )
+    destination = tmp_path / "runtime-fanout.json"
+    written = launch_multi_sitl._write_fanout_runtime_config(
+        config, destination
+    )
+
+    assert written == destination
+    document = json.loads(destination.read_text(encoding="utf-8"))
+    fleet = {
+        drone["drone_id"]: drone
+        for drone in document["fleet"]
+    }
+    assert fleet["sentinel_1"]["params"]["connection"] == (
+        "udp:127.0.0.1:14640"
+    )
+    assert fleet["interceptor_1"]["params"]["connection"] == (
+        "udp:127.0.0.1:14641"
+    )
+    original = {drone["drone_id"]: drone for drone in config["fleet"]}
+    assert original["sentinel_1"]["params"]["connection"] == (
+        "udp:127.0.0.1:14540"
+    )
+
+
+def test_consumer_commands_use_dedicated_fanout_ports(tmp_path):
+    arguments = launch_multi_sitl.build_parser().parse_args(
+        [
+            "--px4-dir",
+            str(tmp_path / "missing-px4"),
+        ]
+    )
+    config = launch_multi_sitl._load_config(
+        launch_multi_sitl.DEFAULT_CONFIG
+    )
+    runtime_config = tmp_path / "runtime-fanout.json"
+    commands, environments = launch_multi_sitl._build_commands(
+        arguments,
+        config,
+        tmp_path / "missing-px4" / "px4",
+        runtime_config_path=runtime_config,
+    )
+
+    assert "udp:127.0.0.1:14642" in commands["aegis-edge"]
+    assert "udp:127.0.0.1:14643" in commands["fly-hostiles"]
+    assert "udp:127.0.0.1:14644" in commands["radar-bridge"]
+    assert "udp:127.0.0.1:14645" in commands["camera-bridge"]
+    assert str(runtime_config) in commands["aegis-runtime"]
+    for role in (
+        "camera-bridge",
+        "radar-bridge",
+        "fly-hostiles",
+        "aegis-edge",
+        "aegis-runtime",
+    ):
+        assert environments[role]["AEGIS_MAVLINK_UDP_LISTEN"] == "1"
+    assert "AEGIS_MAVLINK_UDP_LISTEN" not in environments["sentinel_1"]
+
+
+def test_udp_listen_environment_switches_proxy_clients(monkeypatch):
+    from aegis.fleet.adapters import mavlink
+
+    calls = []
+
+    class FakeMavutil:
+        @staticmethod
+        def mavlink_connection(connection, **kwargs):
+            calls.append((connection, kwargs))
+            return object()
+
+    monkeypatch.setenv("AEGIS_MAVLINK_UDP_LISTEN", "1")
+    mavlink.open_mavlink_connection(
+        "udp:127.0.0.1:14643",
+        source_system=254,
+        mavutil_module=FakeMavutil,
+    )
+    assert calls[-1][1]["input"] is True
+
+    monkeypatch.delenv("AEGIS_MAVLINK_UDP_LISTEN")
+    mavlink.open_mavlink_connection(
+        "udp:127.0.0.1:14643",
+        source_system=255,
+        mavutil_module=FakeMavutil,
+    )
+    assert calls[-1][1]["input"] is False
+
+
+def test_udp_fanout_proxy_broadcasts_and_forwards_commands():
+    upstream_port = 16541
+    client_ports = (16641, 16642)
+
+    upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    upstream.bind(("127.0.0.1", 0))
+    upstream.settimeout(2.0)
+    clients = []
+    for port in client_ports:
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.bind(("127.0.0.1", port))
+        client.settimeout(2.0)
+        clients.append(client)
+
+    proxy = launch_multi_sitl.MavlinkFanoutProxy(
+        {upstream_port: client_ports},
+        socket_timeout_s=0.01,
+    )
+    proxy.start()
+
+    try:
+        upstream.sendto(
+            b"telemetry-heartbeat",
+            ("127.0.0.1", upstream_port),
+        )
+        for client in clients:
+            data, _ = client.recvfrom(65535)
+            assert data == b"telemetry-heartbeat"
+
+        for index, client in enumerate(clients):
+            command = f"command-{index}".encode()
+            client.sendto(command, ("127.0.0.1", upstream_port))
+            data, _ = upstream.recvfrom(65535)
+            assert data == command
+    finally:
+        proxy.stop()
+        upstream.close()
+        for client in clients:
+            client.close()
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", upstream_port))
+    probe.close()
 
 
 class _FakeHeartbeatConnection:
@@ -186,6 +334,7 @@ def test_launcher_does_not_start_bridges_before_heartbeat_barrier(
     environments = {name: {} for name in role_names}
     launched: list[list[str]] = []
     barrier_launches: list[list[str]] = []
+    proxy_starts: list[list[str]] = []
 
     class FakeProcess:
         def __init__(self, command, **kwargs) -> None:
@@ -212,6 +361,17 @@ def test_launcher_does_not_start_bridges_before_heartbeat_barrier(
         barrier_launches.append(list(launched))
         return list(ports)
 
+    class FakeProxy:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self):
+            proxy_starts.append(list(launched))
+            return self
+
+        def stop(self):
+            return None
+
     monkeypatch.setattr(
         launch_multi_sitl,
         "_load_config",
@@ -231,6 +391,11 @@ def test_launcher_does_not_start_bridges_before_heartbeat_barrier(
         launch_multi_sitl,
         "_wait_for_heartbeats",
         fake_wait_for_heartbeats,
+    )
+    monkeypatch.setattr(
+        launch_multi_sitl,
+        "MavlinkFanoutProxy",
+        FakeProxy,
     )
     monkeypatch.setattr(
         launch_multi_sitl.subprocess,
@@ -258,6 +423,11 @@ def test_launcher_does_not_start_bridges_before_heartbeat_barrier(
     assert status == 0
     assert len(barrier_launches) == 1
     assert [command[0] for command in barrier_launches[0]] == [
+        "sentinel_1",
+        "interceptor_1",
+        "hostile_1",
+    ]
+    assert [command[0] for command in proxy_starts[0]] == [
         "sentinel_1",
         "interceptor_1",
         "hostile_1",

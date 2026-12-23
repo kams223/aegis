@@ -48,10 +48,13 @@ The launcher starts, in order:
   `--gz-boot-delay` seconds, so they join the running Gazebo world;
 - a passive MAVLink heartbeat check on ports `14540`/`14541`/`14542`,
   bounded by `--heartbeat-timeout` (default `45` seconds);
+- a bidirectional in-process MAVLink fanout proxy on `14540`/`14541`/
+  `14542`, with one dedicated local port per consumer;
 - `camera_bridge.py` and `radar_bridge.py` for the ground sensors;
 - `fly_hostiles.py`, which flies `hostile_1` inbound;
 - `python -m aegis.edge` as the interceptor companion daemon;
-- `python -m aegis.runtime` with `configs/sitl-full.json`.
+- `python -m aegis.runtime` with a generated copy of
+  `configs/sitl-full.json` whose fleet links use the dedicated ports.
 
 Useful flags:
 
@@ -79,11 +82,25 @@ simulated gimbal bearing during the SITL run.
 
 ## Port map
 
+The proxy binds the PX4-facing ports and gives each consumer a private
+local port. Every PX4 packet is rebroadcast to all local consumers for
+that vehicle; commands from those consumers are forwarded back to PX4's
+source address. This prevents multiple bridges/daemons from stealing or
+contending for the same `udp:127.0.0.1:1454X` socket. Consumer processes
+run with `AEGIS_MAVLINK_UDP_LISTEN=1`, which makes their same `udp:`
+connection strings bind their private local ports.
+
 | Endpoint | Purpose |
 |---|---|
-| `14540` | `sentinel_1` MAVLink (C2) |
-| `14541` | `interceptor_1` MAVLink (C2 + edge daemon) |
-| `14542` | `hostile_1` MAVLink (bridges + hostile driver) |
+| `14540` | `sentinel_1` PX4-facing (heartbeat barrier + proxy upstream) |
+| `14541` | `interceptor_1` PX4-facing (heartbeat barrier + proxy upstream) |
+| `14542` | `hostile_1` PX4-facing (heartbeat barrier + proxy upstream) |
+| `14640` | fanout -> `aegis.runtime` sentinel link |
+| `14641` | fanout -> `aegis.runtime` interceptor link |
+| `14642` | fanout -> `aegis.edge` interceptor link |
+| `14643` | fanout -> `fly_hostiles.py` hostile link |
+| `14644` | fanout -> `radar_bridge.py` hostile link |
+| `14645` | fanout -> `camera_bridge.py` hostile link |
 | `14600` | UDP radar feed into `radar_01` |
 | `14700` / `14701` | Stereo camera feeds into `stereo_01` |
 | `8000` | Operator console API |

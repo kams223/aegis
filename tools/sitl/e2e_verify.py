@@ -486,6 +486,11 @@ async def run_verification(
                         ),
                         timeout_s=5.0,
                     )
+                    # Let any setpoint already in flight when HOLD was
+                    # written reach the endpoint, then require a quiet
+                    # interval with no further velocity setpoints.
+                    await asyncio.sleep(0.2)
+                    status = _read_status(status_paths["interceptor"])
                     before = int(status.get("velocity_setpoints", 0))
                     await asyncio.sleep(0.3)
                     status = _read_status(status_paths["interceptor"])

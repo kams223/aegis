@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -75,25 +76,32 @@ def open_mavlink_connection(
     """Open a pymavlink connection with local-SITL-safe UDP semantics.
 
     ``udp:host:port`` is a client endpoint (the legacy ``udpin:`` spelling
-    remains the listening form).  On Windows pymavlink
-    normally binds a UDP output socket to the *destination* port, which
-    prevents C2 and a companion computer from sharing one simulated PX4
-    endpoint.  For UDP output links we let the socket take an ephemeral
-    local port instead.
+    remains the listening form), unless ``AEGIS_MAVLINK_UDP_LISTEN`` is set.
+    The SITL fanout launcher sets that flag for consumer processes so the
+    same ``udp:`` strings bind their dedicated local proxy ports.  On
+    Windows pymavlink normally binds a UDP output socket to the *destination*
+    port, which prevents C2 and a companion computer from sharing one
+    simulated PX4 endpoint.  For UDP output links we let the socket take an
+    ephemeral local port instead.
     """
 
     if mavutil_module is None:
         from pymavlink import mavutil as mavutil_module
 
+    listen_udp = os.environ.get(
+        "AEGIS_MAVLINK_UDP_LISTEN", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
     options: dict[str, Any] = {}
 
     if connection.startswith("udp:"):
-        options["input"] = False
+        options["input"] = listen_udp
 
     patched_platform = False
     real_system = None
 
-    if connection.startswith(("udp:", "udpout:")):
+    if connection.startswith(("udp:", "udpout:")) and not (
+        listen_udp and connection.startswith("udp:")
+    ):
         import platform
 
         real_system = platform.system

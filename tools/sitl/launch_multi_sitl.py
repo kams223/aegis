@@ -4,24 +4,29 @@
 
 Three PX4 instances are started on MAVLink UDP ports 14540/14541/14542:
 ``sentinel_1``, ``interceptor_1`` (plus the ``aegis.edge`` companion
-daemon), and ``hostile_1``.  The sensor bridges and the hostile flight
-driver run alongside the C2 runtime.  Every child is started in its own
-POSIX session so the final cleanup also takes down Gazebo processes that
-PX4 spawned.
+daemon), and ``hostile_1``.  After the heartbeat readiness check a
+bidirectional UDP fanout proxy owns those PX4-facing ports and gives
+every consumer its own local port.  The sensor bridges and the hostile
+flight driver run alongside the C2 runtime.  Every child is started in
+its own POSIX session so the final cleanup also takes down Gazebo
+processes that PX4 spawned.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +56,26 @@ VEHICLES = (
     Vehicle("interceptor_1", 1, 14541, "15,0,0"),
     Vehicle("hostile_1", 2, 14542, "30,0,0"),
 )
+
+# Consumer-facing local ports. Each consumer binds exactly one of these
+# through the AEGIS_MAVLINK_UDP_LISTEN mode, so no two processes ever
+# compete for the PX4 remote ports.
+SENTINEL_RUNTIME_PORT = 14640
+INTERCEPTOR_RUNTIME_PORT = 14641
+INTERCEPTOR_EDGE_PORT = 14642
+HOSTILE_FLY_PORT = 14643
+HOSTILE_RADAR_PORT = 14644
+HOSTILE_CAMERA_PORT = 14645
+
+FANOUT_ROUTES: dict[int, tuple[int, ...]] = {
+    14540: (SENTINEL_RUNTIME_PORT,),
+    14541: (INTERCEPTOR_RUNTIME_PORT, INTERCEPTOR_EDGE_PORT),
+    14542: (
+        HOSTILE_FLY_PORT,
+        HOSTILE_RADAR_PORT,
+        HOSTILE_CAMERA_PORT,
+    ),
+}
 
 
 def _python_environment() -> dict[str, str]:
@@ -99,6 +124,58 @@ def _interceptor_target_system(config: dict) -> int:
         if drone.get("drone_id") == "interceptor_1":
             return int(drone.get("params", {}).get("target_system", 2))
     return 2
+
+
+def _fanout_runtime_connections() -> dict[str, str]:
+    return {
+        "sentinel_1": f"udp:127.0.0.1:{SENTINEL_RUNTIME_PORT}",
+        "interceptor_1": f"udp:127.0.0.1:{INTERCEPTOR_RUNTIME_PORT}",
+    }
+
+
+def _write_fanout_runtime_config(
+    config: dict,
+    destination: Path | None = None,
+) -> Path:
+    """Write a runtime config whose fleet uses the proxy's local ports."""
+
+    document = copy.deepcopy(config)
+    connections = _fanout_runtime_connections()
+
+    for drone in document.get("fleet", []):
+        if not isinstance(drone, dict):
+            continue
+
+        drone_id = drone.get("drone_id")
+        if drone_id not in connections:
+            continue
+
+        params = drone.get("params")
+        if not isinstance(params, dict):
+            params = {}
+            drone["params"] = params
+
+        params["connection"] = connections[drone_id]
+
+    created = destination is None
+    if created:
+        descriptor, name = tempfile.mkstemp(
+            prefix="aegis-sitl-runtime-", suffix=".json"
+        )
+        os.close(descriptor)
+        destination = Path(name)
+
+    try:
+        destination.write_text(
+            json.dumps(document, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        if created:
+            destination.unlink(missing_ok=True)
+        raise
+
+    return destination
 
 
 def _environment_script() -> Path:
@@ -264,6 +341,158 @@ def _wait_for_heartbeats(
                 pass
 
 
+class MavlinkFanoutProxy:
+    """Bidirectional UDP fanout for one or more PX4 MAVLink links.
+
+    The proxy binds the real PX4 remote ports (``14540``/``14541``/
+    ``14542``) and rebroadcasts every upstream packet to the consumer
+    ports for that vehicle. Consumer packets arriving from one of those
+    dedicated local ports are forwarded back to the last upstream source
+    address, which is how PX4 learns the reply path.
+    """
+
+    def __init__(
+        self,
+        routes: Mapping[int, Sequence[int]] | None = None,
+        *,
+        host: str = "127.0.0.1",
+        socket_timeout_s: float = 0.05,
+    ) -> None:
+        selected = FANOUT_ROUTES if routes is None else routes
+        self._routes = {
+            int(upstream): tuple(int(port) for port in clients)
+            for upstream, clients in selected.items()
+        }
+        self.host = host
+        self.socket_timeout_s = float(socket_timeout_s)
+        self._stop_event = threading.Event()
+        self._sockets: list[socket.socket] = []
+        self._threads: list[threading.Thread] = []
+        self._lock = threading.Lock()
+
+    @property
+    def routes(self) -> dict[int, tuple[int, ...]]:
+        return dict(self._routes)
+
+    def start(self) -> "MavlinkFanoutProxy":
+        with self._lock:
+            if self._threads:
+                return self
+
+            self._stop_event.clear()
+
+            try:
+                for upstream_port in sorted(self._routes):
+                    sock = socket.socket(
+                        socket.AF_INET, socket.SOCK_DGRAM
+                    )
+                    sock.bind((self.host, upstream_port))
+                    sock.settimeout(self.socket_timeout_s)
+                    self._sockets.append(sock)
+
+                for upstream_port, client_ports in self._routes.items():
+                    sock = self._sockets[
+                        sorted(self._routes).index(upstream_port)
+                    ]
+                    thread = threading.Thread(
+                        target=self._route_loop,
+                        args=(
+                            client_ports,
+                            sock,
+                        ),
+                        name=f"mavlink-fanout-{upstream_port}",
+                        daemon=True,
+                    )
+                    self._threads.append(thread)
+            except Exception:
+                for sock in self._sockets:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                self._sockets.clear()
+                self._threads.clear()
+                raise
+
+            for thread in self._threads:
+                thread.start()
+
+            return self
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        threads = list(self._threads)
+        self._threads.clear()
+
+        for thread in threads:
+            thread.join(
+                timeout=max(0.5, self.socket_timeout_s * 4.0)
+            )
+
+        for sock in self._sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+        self._sockets.clear()
+
+    close = stop
+
+    def __enter__(self) -> "MavlinkFanoutProxy":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
+
+    def _route_loop(
+        self,
+        client_ports: tuple[int, ...],
+        sock: socket.socket,
+    ) -> None:
+        client_set = set(client_ports)
+        upstream_source: tuple[str, int] | None = None
+
+        while not self._stop_event.is_set():
+            try:
+                payload, source = sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                # Windows reports ICMP "port unreachable" as a socket
+                # error after a broadcast to a not-yet-bound consumer.
+                # Keep listening until shutdown.
+                if self._stop_event.is_set():
+                    break
+                continue
+
+            if source[1] in client_set and upstream_source is None:
+                # A consumer sent before PX4's source was learned.
+                # Drop it rather than mistake it for upstream data.
+                continue
+
+            if upstream_source is not None and source != upstream_source:
+                # A consumer command/heartbeat; PX4 is the only valid
+                # destination for it. This also covers consumers using
+                # an ephemeral source port.
+                try:
+                    sock.sendto(payload, upstream_source)
+                except OSError:
+                    pass
+                continue
+
+            # The only other source on this upstream port is PX4.
+            upstream_source = source
+
+            for client_port in client_ports:
+                try:
+                    sock.sendto(
+                        payload, (self.host, client_port)
+                    )
+                except OSError:
+                    pass
+
+
 def _validate_environment(
     *,
     px4_dir: Path,
@@ -299,10 +528,18 @@ def _build_commands(
     arguments: argparse.Namespace,
     config: dict,
     px4_bin: Path,
+    *,
+    runtime_config_path: Path | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
     environment = _python_environment()
+    environment["AEGIS_MAVLINK_UDP_LISTEN"] = "1"
     python = sys.executable
     config_path = arguments.config
+    runtime_config = (
+        runtime_config_path
+        or getattr(arguments, "runtime_config_path", None)
+        or config_path
+    )
     origin = _origin_argument(config)
     intrinsics = _intrinsics_argument(config)
 
@@ -330,7 +567,7 @@ def _build_commands(
         python,
         str(ROOT / "tools" / "demo" / "camera_bridge.py"),
         "--hostiles",
-        "udp:127.0.0.1:14542",
+        f"udp:127.0.0.1:{HOSTILE_CAMERA_PORT}",
         "--config",
         str(config_path),
         "--origin",
@@ -349,7 +586,7 @@ def _build_commands(
             python,
             str(ROOT / "tools" / "demo" / "radar_bridge.py"),
             "--hostiles",
-            "udp:127.0.0.1:14542",
+            f"udp:127.0.0.1:{HOSTILE_RADAR_PORT}",
             "--target",
             "127.0.0.1:14600",
             "--origin",
@@ -365,7 +602,7 @@ def _build_commands(
         python,
         str(ROOT / "tools" / "demo" / "fly_hostiles.py"),
         "--vehicles",
-        "udp:127.0.0.1:14542",
+        f"udp:127.0.0.1:{HOSTILE_FLY_PORT}",
         "--altitude",
         "40",
         "--range",
@@ -380,7 +617,7 @@ def _build_commands(
         "-m",
         "aegis.edge",
         "--mavlink",
-        "udp:127.0.0.1:14541",
+        f"udp:127.0.0.1:{INTERCEPTOR_EDGE_PORT}",
         "--target-system",
         str(_interceptor_target_system(config)),
         "--camera",
@@ -401,7 +638,7 @@ def _build_commands(
         "-m",
         "aegis.runtime",
         "--config",
-        str(config_path),
+        str(runtime_config),
         "--scenario",
         "live",
         "--operator",
@@ -486,6 +723,13 @@ def _print_plan(
         print(
             f"  MAVLink heartbeat timeout: {heartbeat_timeout:g}s"
         )
+    for upstream, clients in FANOUT_ROUTES.items():
+        print(
+            f"  MAVLink fanout {upstream} -> "
+            + "/".join(str(port) for port in clients)
+        )
+    for drone_id, connection in _fanout_runtime_connections().items():
+        print(f"  runtime fleet {drone_id}: {connection}")
     for name, command in commands.items():
         print(f"[{name}] {' '.join(command)}")
         if name in {vehicle.name for vehicle in VEHICLES}:
@@ -631,17 +875,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {problem}", file=sys.stderr)
         return 2
 
-    commands, environments = _build_commands(
-        arguments, config, px4_bin
-    )
+    runtime_config_path = _write_fanout_runtime_config(config)
+    arguments.runtime_config_path = runtime_config_path
+    try:
+        commands, environments = _build_commands(
+            arguments, config, px4_bin
+        )
+    except Exception:
+        runtime_config_path.unlink(missing_ok=True)
+        raise
 
     if arguments.dry_run:
-        _print_plan(
-            commands,
-            environments,
-            gz_boot_delay=arguments.gz_boot_delay,
-            heartbeat_timeout=arguments.heartbeat_timeout,
-        )
+        try:
+            _print_plan(
+                commands,
+                environments,
+                gz_boot_delay=arguments.gz_boot_delay,
+                heartbeat_timeout=arguments.heartbeat_timeout,
+            )
+        finally:
+            runtime_config_path.unlink(missing_ok=True)
         return 0
 
     if not valid:
@@ -663,6 +916,7 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(handler, _request_stop)
 
     children: list[tuple[str, subprocess.Popen]] = []
+    fanout_proxy: MavlinkFanoutProxy | None = None
 
     def _launch(name: str) -> None:
         command = commands[name]
@@ -733,6 +987,26 @@ def main(argv: list[str] | None = None) -> int:
         if stop_event.is_set():
             return 0
 
+        try:
+            fanout_proxy = MavlinkFanoutProxy().start()
+        except OSError as error:
+            print(
+                f"[launcher] could not bind MAVLink fanout proxy: "
+                f"{error}",
+                file=sys.stderr,
+            )
+            return 1
+
+        print(
+            "[launcher] MAVLink fanout proxy ready: "
+            + ", ".join(
+                f"{upstream} -> "
+                + "/".join(str(port) for port in clients)
+                for upstream, clients in FANOUT_ROUTES.items()
+            ),
+            flush=True,
+        )
+
         startup_order = [
             "camera-bridge",
             "radar-bridge",
@@ -771,6 +1045,9 @@ def main(argv: list[str] | None = None) -> int:
 
     finally:
         _cleanup(children)
+        if fanout_proxy is not None:
+            fanout_proxy.stop()
+        runtime_config_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":  # pragma: no cover - script entry point
