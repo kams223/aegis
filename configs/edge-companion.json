@@ -1,0 +1,18 @@
+{
+  "mavlink": "udp:127.0.0.1:14540",
+  "camera": "none",
+  "model": null,
+  "intrinsics": {
+    "fx": 600.0,
+    "fy": 600.0,
+    "cx": 320.0,
+    "cy": 240.0
+  },
+  "rate_hz": 50.0,
+  "nav_gain": 4.0,
+  "max_speed": 25.0,
+  "max_vertical_speed": 8.0,
+  "max_visual_dropout_ms": 250,
+  "max_telemetry_age_ms": 250,
+  "max_heartbeat_age_ms": 250
+}

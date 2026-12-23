@@ -215,6 +215,7 @@ class OnboardCameraPipeline:
         )
 
         self.latest: PixelDetection | None = None
+        self.last_error: BaseException | None = None
         self._last_pixel: tuple[float, float] | None = None
         self._running = False
         self._task: asyncio.Task | None = None
@@ -382,16 +383,20 @@ class OnboardCameraPipeline:
 
         try:
             image = await asyncio.to_thread(self._read_image)
-        except Exception:  # noqa: BLE001 - camera loss must not kill the loop
+        except Exception as error:  # noqa: BLE001 - camera loss must not kill the loop
+            self.last_error = error
             logger.exception("onboard camera frame read failed")
             return None
+
+        self.last_error = None
 
         if image is None:
             return None
 
         try:
             return await asyncio.to_thread(self.process_frame, image)
-        except Exception:  # noqa: BLE001 - inference failure must not kill the loop
+        except Exception as error:  # noqa: BLE001 - inference failure must not kill the loop
+            self.last_error = error
             logger.exception("onboard camera inference failed")
             return None
 

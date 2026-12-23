@@ -1,12 +1,13 @@
 # Configurations
 
-Three configurations ship, and they are not interchangeable.
+Four configurations ship, and they are not interchangeable.
 
 | File | Purpose | Passes `--preflight`? |
 |---|---|---|
 | `runtime.json` | Simulator default: three sensors, two simulated vehicles | **No** — declares no operating volume |
 | `sitl.json` | PX4 SITL: two MAVLink vehicles, small operating volume | Yes |
 | `site.example.json` | Template for a real site | Yes |
+| `edge-companion.json` | Example standalone companion-computer edge profile | Not applicable |
 
 ## Why `runtime.json` fails preflight
 
@@ -47,3 +48,36 @@ When you add sensors, revisit `degradation`. The thresholds decide how
 much of the picture must be intact before Aegis will designate or
 engage; `sensor_grace_s` is how long a sensor may be silent before it
 counts as lost.
+
+## Edge companion (onboard interceptor)
+
+`edge-companion.json` is an example deployment profile for the standalone
+companion-computer daemon. The daemon does not require a full site
+configuration: it consumes the C2's `MAV_CMD_USER_1` / `MAV_CMD_USER_2`
+terminal cues and streams OFFBOARD velocity setpoints directly to PX4.
+The example's values correspond to the CLI flags:
+
+```bash
+python -m aegis.edge \
+  --mavlink udp:127.0.0.1:14540 \
+  --camera 0 \
+  --model yolo11n.pt \
+  --intrinsics 600,600,320,240 \
+  --rate-hz 50 \
+  --nav-gain 4 \
+  --max-speed 25
+```
+
+Omit `--camera` (or pass `--camera none`) for passive cue-only mode, in
+which the daemon acknowledges cues and watches the deadman but never
+commands OFFBOARD. Omitting `--model` falls back to a stub detector, so
+use a real weights path for visual tracking. `--mavlink` accepts
+`udp:127.0.0.1:14540` for PX4 SITL or a serial endpoint such as
+`/dev/ttyTHS1:921600`.
+
+The daemon stops streaming and commands PX4 HOLD if the C2 cue expires
+(default 500 ms), PX4 telemetry or its heartbeat goes stale (250 ms), the
+camera pipeline fails, or the safety pilot leaves OFFBOARD. A pilot
+override latches and requires a fresh C2 cue after the pilot returns
+control. `pymavlink` is needed for the live transport; the optional
+Ultralytics model is only loaded when `--model` is supplied.
