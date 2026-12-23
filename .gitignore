@@ -39,3 +39,11 @@ data/images/
 .vscode/
 .DS_Store
 *:Zone.Identifier
+
+# Scratch, generated and local state artifacts
+*.ndjson
+!tests/fixtures/**/*.ndjson
+tmp*/
+*.db
+*.sqlite3
+*.sqlite3-journal

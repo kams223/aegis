@@ -1,5 +1,6 @@
 """Phase 5 tests: fleet manager, task assigner, controllers, swarm."""
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -151,7 +152,7 @@ if __name__ == "__main__":
     print("Aegis Phase 5 Fleet Management Tests")
     print("=" * 40)
     test_fleet_manager()
-    test_task_assigner()
+    asyncio.run(test_task_assigner())
     test_swarm_coordinator()
     print("=" * 40)
     print("ALL PHASE 5 TESTS PASSED")

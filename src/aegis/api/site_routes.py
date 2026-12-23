@@ -66,7 +66,18 @@ def create_sites_router(
 
     authorized = [Depends(require_token)]
 
-    async def _run(action):
+    def _require_site(service, site_id: str) -> None:
+        try:
+            service.service(site_id)
+        except UnknownSite as error:
+            raise HTTPException(
+                status_code=404,
+                detail=f"unknown site {error.args[0]!r}",
+            ) from error
+
+    async def _run(action, service, site_id: str):
+        _require_site(service, site_id)
+
         try:
             result = action()
             if inspect.isawaitable(result):
@@ -112,6 +123,7 @@ def create_sites_router(
         designate: str = "none",
     ) -> dict[str, Any]:
         service = service_factory()
+        _require_site(service, site_id)
 
         try:
             return await service.start_session(
@@ -136,6 +148,7 @@ def create_sites_router(
     @router.post("/{site_id}/emergency-stop", dependencies=authorized)
     async def emergency_stop(site_id: str) -> dict[str, Any]:
         service = service_factory()
+        _require_site(service, site_id)
 
         try:
             return await service.stop(site_id)
@@ -161,7 +174,9 @@ def create_sites_router(
         return await _run(
             lambda: service.investigate(
                 site_id, track_id, operator=operator
-            )
+            ),
+            service,
+            site_id,
         )
 
     @router.post(
@@ -175,7 +190,9 @@ def create_sites_router(
         return await _run(
             lambda: service.lock(
                 site_id, track_id, operator=operator
-            )
+            ),
+            service,
+            site_id,
         )
 
     @router.post(
@@ -189,7 +206,9 @@ def create_sites_router(
         return await _run(
             lambda: service.unlock(
                 site_id, track_id, operator=operator
-            )
+            ),
+            service,
+            site_id,
         )
 
     @router.post(
@@ -203,7 +222,9 @@ def create_sites_router(
         return await _run(
             lambda: service.engage(
                 site_id, track_id, operator=operator
-            )
+            ),
+            service,
+            site_id,
         )
 
     @router.post(
@@ -217,7 +238,9 @@ def create_sites_router(
         return await _run(
             lambda: service.clear(
                 site_id, track_id, operator=operator
-            )
+            ),
+            service,
+            site_id,
         )
 
     # ------------------------------------------------------------------
@@ -236,7 +259,9 @@ def create_sites_router(
         return await _run(
             lambda: service.approve(
                 site_id, engagement_id, operator=operator
-            )
+            ),
+            service,
+            site_id,
         )
 
     @router.post(
@@ -251,7 +276,9 @@ def create_sites_router(
         return await _run(
             lambda: service.deny(
                 site_id, engagement_id, operator=operator
-            )
+            ),
+            service,
+            site_id,
         )
 
     return router

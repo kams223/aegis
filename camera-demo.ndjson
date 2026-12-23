@@ -1,1 +1,0 @@
-{"config": "configs/camera-only.json", "designate": "zone", "kind": "session_start", "mode": "supervised", "operator": "approve", "scenario": "live", "type": "event"}
