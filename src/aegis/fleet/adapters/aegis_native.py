@@ -11,6 +11,7 @@ import math
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 from aegis.core.pinhole import (
@@ -168,6 +169,9 @@ class AegisNativeDrone(DroneInterface):
         )
         self._edge_controller: EdgeTerminalController | None = None
         self._onboard_camera: Any = None
+        self._last_camera_detection_key: tuple[Any, ...] | None = None
+        self._last_camera_detection_sim_time = 0.0
+        self._sim_clock_s = 0.0
 
         # background update task
         self._update_task: asyncio.Task[None] | None = None
@@ -386,6 +390,16 @@ class AegisNativeDrone(DroneInterface):
     async def send_terminal_cue(
         self, cue: TerminalPursuitCue
     ) -> None:
+        if (
+            self._terminal_cue is None
+            or self._terminal_cue.track_id != cue.track_id
+        ):
+            self._last_camera_detection_key = None
+            self._last_camera_detection_sim_time = self._sim_clock_s
+
+        cue = replace(
+            cue, timestamp_monotonic=self._sim_clock_s
+        )
         self._terminal_cue = cue
         self._target_id = cue.track_id
         self._target_position = None
@@ -398,12 +412,14 @@ class AegisNativeDrone(DroneInterface):
             )
 
         self._edge_controller.receive_cue(
-            cue, now_monotonic=time.monotonic()
+            cue, now_monotonic=self._sim_clock_s
         )
 
     async def revoke_terminal_cue(self) -> None:
         self._terminal_cue = None
         self._velocity_override = None
+        self._last_camera_detection_key = None
+        self._last_camera_detection_sim_time = self._sim_clock_s
 
         if self._edge_controller is not None:
             self._edge_controller.revoke_cue()
@@ -411,6 +427,10 @@ class AegisNativeDrone(DroneInterface):
     @property
     def terminal_cue(self) -> TerminalPursuitCue | None:
         return self._terminal_cue
+
+    @property
+    def sim_clock_s(self) -> float:
+        return self._sim_clock_s
 
     @property
     def edge_controller(self) -> EdgeTerminalController | None:
@@ -483,17 +503,22 @@ class AegisNativeDrone(DroneInterface):
         if dt == 0.0:
             return
 
-        step_dt = dt / substep_count
+        await self._advance_simulation(dt, substep_count)
 
-        for _ in range(substep_count):
+    async def _advance_simulation(
+        self, dt: float, substeps: int
+    ) -> None:
+        step_dt = dt / substeps
+
+        for _ in range(substeps):
+            self._sim_clock_s += step_dt
             await self._edge_step(step_dt)
             self._sim_step(step_dt)
 
     async def _sim_loop(self) -> None:
         """Simulate flight dynamics and the onboard terminal loop at 50 Hz."""
         while self._connected:
-            await self._edge_step(0.02)
-            self._sim_step(0.02)
+            await self._advance_simulation(0.02, 1)
             await asyncio.sleep(0.02)
 
     async def _edge_step(self, dt: float) -> None:
@@ -502,7 +527,7 @@ class AegisNativeDrone(DroneInterface):
         if self._terminal_cue is None or self._edge_controller is None:
             return
 
-        now = time.monotonic()
+        now = self._sim_clock_s
 
         if not self._edge_controller.is_cue_valid(now):
             self._terminal_cue = None
@@ -515,6 +540,24 @@ class AegisNativeDrone(DroneInterface):
 
             detection = self._onboard_camera.latest_detection()
             if detection is not None:
+                detection_key = (
+                    detection.timestamp_monotonic,
+                    detection.timestamp_utc,
+                    detection.u_px,
+                    detection.v_px,
+                    detection.label,
+                )
+                if detection_key != self._last_camera_detection_key:
+                    self._last_camera_detection_key = detection_key
+                    self._last_camera_detection_sim_time = (
+                        self._sim_clock_s
+                    )
+                detection = replace(
+                    detection,
+                    timestamp_monotonic=(
+                        self._last_camera_detection_sim_time
+                    ),
+                )
                 self._edge_controller.ingest_pixel_detection(detection)
 
             await self._edge_controller.tick(

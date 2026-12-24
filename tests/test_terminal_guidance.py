@@ -558,8 +558,40 @@ async def test_native_step_simulation_advances_exact_substeps():
 
         assert step_dts == pytest.approx([0.02] * 5)
         assert drone._x > 0.0
+        assert drone.sim_clock_s == pytest.approx(0.1)
         # Manual stepping must not leave the wall-clock fallback running.
         assert drone._update_task is None
+    finally:
+        await drone.disconnect()
+
+
+async def test_native_terminal_cue_uses_simulated_clock():
+    drone = _native_interceptor()
+    await drone.suspend_simulation()
+    await drone.connect()
+
+    try:
+        await drone.step_simulation(0.2)
+        await drone.send_terminal_cue(_cue())
+
+        assert drone.sim_clock_s == pytest.approx(0.2)
+        assert drone.terminal_cue is not None
+        assert drone.terminal_cue.timestamp_monotonic == pytest.approx(
+            drone.sim_clock_s
+        )
+        assert drone.edge_controller is not None
+        assert drone.edge_controller.cue is not None
+        assert (
+            drone.edge_controller.cue.timestamp_monotonic
+            == pytest.approx(drone.sim_clock_s)
+        )
+
+        # Wall-clock delay must not consume any part of the cue TTL.
+        await asyncio.sleep(0.6)
+        assert drone.sim_clock_s == pytest.approx(0.2)
+        assert drone.edge_controller.is_cue_valid(
+            drone.sim_clock_s
+        )
     finally:
         await drone.disconnect()
 
