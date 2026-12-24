@@ -29,11 +29,14 @@ outputs/
 # Local datasets
 data/videos/
 data/images/
+data/datasets/
 
-# Downloaded AI model weights
+# Downloaded AI model weights and exported edge formats
 *.pt
 *.onnx
 *.engine
+*_ncnn_model/
+runs/
 
 # Editor and operating-system files
 .vscode/
