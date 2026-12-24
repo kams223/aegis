@@ -4,8 +4,9 @@ The C2 hands off a ``TerminalPursuitCue`` at 10 Hz. This edge-side
 controller may act only while a cue is fresh and unrevoked: a deadman
 watchdog expires it after ``grant_ttl_ms`` and stops emitting velocity
 setpoints. While active it turns camera pixels into an inertial line of
-sight, estimates the LOS rate and emits a 3D proportional-navigation
-velocity command, clamped by speed limits and the terrain altitude floor.
+sight, estimates the LOS rate, drives a forward closing speed along the
+LOS, and adds a 3D proportional-navigation lateral command, all clamped
+by speed limits and the terrain altitude floor.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ class EdgeTerminalController:
         navigation_constant: float = 4.0,
         max_horizontal_speed_mps: float = 25.0,
         max_vertical_speed_mps: float = 8.0,
+        cruise_speed_mps: float | None = None,
         los_filter_alpha: float = 0.5,
         max_visual_dropout_ms: int = 250,
         period_s: float = 0.02,
@@ -71,7 +73,11 @@ class EdgeTerminalController:
                 "max_horizontal_speed_mps must be positive"
             )
         if max_vertical_speed_mps <= 0:
-            raise ValueError("max_vertical_speed_mps must be positive")
+            raise ValueError(
+                "max_vertical_speed_mps must be positive"
+            )
+        if cruise_speed_mps is not None and cruise_speed_mps <= 0:
+            raise ValueError("cruise_speed_mps must be positive")
         if not 0.0 < los_filter_alpha <= 1.0:
             raise ValueError("los_filter_alpha must be in (0, 1]")
         if max_visual_dropout_ms <= 0:
@@ -84,6 +90,11 @@ class EdgeTerminalController:
         self._navigation_constant = navigation_constant
         self._max_horizontal_speed = max_horizontal_speed_mps
         self._max_vertical_speed = max_vertical_speed_mps
+        self._cruise_speed_mps = (
+            float(max_horizontal_speed_mps)
+            if cruise_speed_mps is None
+            else float(cruise_speed_mps)
+        )
         self._los_filter_alpha = los_filter_alpha
         self._max_visual_dropout_s = (
             float(max_visual_dropout_ms) / 1000.0
@@ -98,6 +109,7 @@ class EdgeTerminalController:
         self._los_rate: Vector = (0.0, 0.0, 0.0)
         self._prev_timestamp: float | None = None
         self._v_cmd: Vector = (0.0, 0.0, 0.0)
+        self._pn_velocity: Vector = (0.0, 0.0, 0.0)
         self._latest_detection: PixelDetection | None = None
         self._last_detection_timestamp: float | None = None
         self._last_detection_los: Vector | None = None
@@ -147,6 +159,7 @@ class EdgeTerminalController:
             self._los_rate = (0.0, 0.0, 0.0)
             self._prev_timestamp = None
             self._v_cmd = (0.0, 0.0, 0.0)
+            self._pn_velocity = (0.0, 0.0, 0.0)
             self._latest_detection = None
             self._last_detection_timestamp = None
             self._last_detection_los = None
@@ -164,6 +177,7 @@ class EdgeTerminalController:
         self._los_rate = (0.0, 0.0, 0.0)
         self._prev_timestamp = None
         self._v_cmd = (0.0, 0.0, 0.0)
+        self._pn_velocity = (0.0, 0.0, 0.0)
         self._latest_detection = None
         self._last_detection_timestamp = None
         self._last_detection_los = None
@@ -268,12 +282,15 @@ class EdgeTerminalController:
         """Run one 50 Hz PN step against the latest visual observation.
 
         A fresh observation updates the LOS filter and angular-rate
-        estimate. Between observations the filter predicts LOS along the
-        estimated angular rate, so 15-20 Hz camera detections still drive
-        a 50 Hz control loop. If no observation has arrived within
-        ``max_visual_dropout_ms``, lateral PN acceleration is zeroed and
-        the last bounded velocity is held until re-acquisition or deadman
-        expiry.
+        estimate. The velocity command is decomposed into a forward
+        closing component along the LOS (at least the configured cruise
+        speed) plus a cross-LOS PN correction, so a zero LOS rate does not
+        stall a head-on or stationary engagement. Between observations
+        the filter predicts LOS along the estimated angular rate, so
+        15-20 Hz camera detections still drive a 50 Hz control loop. If no
+        observation has arrived within ``max_visual_dropout_ms``, lateral
+        PN acceleration is zeroed and the last bounded velocity is held
+        until re-acquisition or deadman expiry.
         """
 
         now = (
@@ -312,7 +329,6 @@ class EdgeTerminalController:
 
         los: Vector | None = self._los_hat
         omega: Vector = (0.0, 0.0, 0.0)
-        use_pn = False
 
         if not fresh:
             self._visual_lost = True
@@ -331,24 +347,21 @@ class EdgeTerminalController:
                 self._last_detection_timestamp = (
                     detection.timestamp_monotonic
                 )
-                self._v_cmd = (
-                    telemetry.vx,
-                    telemetry.vy,
-                    telemetry.vz,
-                )
+                self._pn_velocity = (0.0, 0.0, 0.0)
                 self._visual_lost = False
                 los = los_meas
 
             elif self._visual_lost and new_detection:
-                # Re-acquisition after a real dropout: restart the filter
-                # rather than extrapolating over the gap. The bounded
-                # coasting velocity stays in effect for this tick.
+                # Re-acquisition after a real dropout: restart the LOS
+                # filter and lateral correction rather than extrapolating
+                # over the gap.
                 self._los_hat = los_meas
                 self._los_rate = (0.0, 0.0, 0.0)
                 self._last_detection_los = los_meas
                 self._last_detection_timestamp = (
                     detection.timestamp_monotonic
                 )
+                self._pn_velocity = (0.0, 0.0, 0.0)
                 self._visual_lost = False
                 los = los_meas
 
@@ -410,21 +423,44 @@ class EdgeTerminalController:
                 los = self._los_hat
                 omega = self._los_rate
 
-            use_pn = los is not None
-
-        if use_pn and los is not None:
-            v_c = max(0.0, float(self._cue.closing_speed_mps))
+        if fresh and los is not None:
+            # The closing channel is always driven down the line of sight;
+            # terminal PN is a lateral correction layered on top. Without
+            # this forward channel, a head-on or stationary target has a
+            # zero LOS rate and a pure PN law stalls at the initial speed.
+            v_c = min(
+                self._max_horizontal_speed,
+                max(
+                    0.0,
+                    float(self._cue.closing_speed_mps),
+                    self._cruise_speed_mps,
+                ),
+            )
             pn = _cross(omega, los)
             accel = tuple(
                 self._navigation_constant * v_c * pn[i]
                 for i in range(3)
             )
-        else:
-            accel = (0.0, 0.0, 0.0)
 
-        vx = self._v_cmd[0] + accel[0] * dt
-        vy = self._v_cmd[1] + accel[1] * dt
-        vz = self._v_cmd[2] + accel[2] * dt
+            # Integrate only the cross-LOS component. The along-LOS
+            # component is commanded explicitly at v_c every tick.
+            self._pn_velocity = tuple(
+                self._pn_velocity[i] + accel[i] * dt
+                for i in range(3)
+            )
+            along_los = _dot(self._pn_velocity, los)
+            self._pn_velocity = tuple(
+                self._pn_velocity[i] - along_los * los[i]
+                for i in range(3)
+            )
+
+            vx = v_c * los[0] + self._pn_velocity[0]
+            vy = v_c * los[1] + self._pn_velocity[1]
+            vz = v_c * los[2] + self._pn_velocity[2]
+        else:
+            # No fresh visual observation: hold the last bounded command
+            # until re-acquisition or deadman expiry.
+            vx, vy, vz = self._v_cmd
 
         horizontal = math.sqrt(vx * vx + vy * vy)
         if horizontal > self._max_horizontal_speed:

@@ -525,6 +525,19 @@ def test_optical_to_enu_respects_heading_and_level_axes():
     assert right == pytest.approx((0.0, -1.0, 0.0))
 
 
+async def test_native_velocity_command_supersedes_goto_target():
+    drone = _native_interceptor()
+
+    await drone.goto(100.0, 0.0, 50.0, speed=10.0)
+    await drone.send_velocity_enu(1.0, 0.0, 0.0)
+
+    assert drone._target_position is None
+    assert drone._velocity_override == (1.0, 0.0, 0.0)
+
+    drone._sim_step(0.02)
+    assert drone._vx > 0.0
+
+
 async def test_edge_watchdog_stops_on_expiry_and_revoke():
     drone = _native_interceptor()
     intrinsics = PinholeIntrinsics(500.0, 500.0, 320.0, 240.0)
@@ -552,6 +565,53 @@ async def test_edge_watchdog_stops_on_expiry_and_revoke():
     ) is None
 
 
+async def test_edge_drives_forward_closing_speed_with_zero_los_rate():
+    drone = _native_interceptor()
+    intrinsics = PinholeIntrinsics(500.0, 500.0, 320.0, 240.0)
+    edge = EdgeTerminalController(
+        drone,
+        intrinsics,
+        max_horizontal_speed_mps=20.0,
+        cruise_speed_mps=15.0,
+    )
+
+    edge.receive_cue(
+        _cue(closing_speed_mps=0.0),
+        now_monotonic=0.0,
+    )
+
+    first = await edge.update(
+        320.0, 240.0, 0.02, _telemetry(z=70.0)
+    )
+    assert first == pytest.approx((15.0, 0.0, 0.0))
+
+    second = await edge.update(
+        320.0, 240.0, 0.04, _telemetry(z=70.0)
+    )
+    assert second == pytest.approx((15.0, 0.0, 0.0))
+
+
+async def test_edge_closing_speed_is_capped_by_max_speed():
+    drone = _native_interceptor()
+    intrinsics = PinholeIntrinsics(500.0, 500.0, 320.0, 240.0)
+    edge = EdgeTerminalController(
+        drone,
+        intrinsics,
+        max_horizontal_speed_mps=20.0,
+        cruise_speed_mps=5.0,
+    )
+
+    edge.receive_cue(
+        _cue(closing_speed_mps=100.0),
+        now_monotonic=0.0,
+    )
+
+    command = await edge.update(
+        320.0, 240.0, 0.02, _telemetry(z=70.0)
+    )
+    assert command == pytest.approx((20.0, 0.0, 0.0))
+
+
 async def test_edge_pn_responds_to_los_rate_and_enforces_floor():
     drone = _native_interceptor()
     intrinsics = PinholeIntrinsics(500.0, 500.0, 320.0, 240.0)
@@ -559,17 +619,19 @@ async def test_edge_pn_responds_to_los_rate_and_enforces_floor():
 
     edge.receive_cue(_cue(min_altitude_enu=60.0), now_monotonic=0.0)
 
-    # first frame: straight ahead, vehicle already above the floor
+    # first frame: straight ahead, vehicle already above the floor; the
+    # along-LOS closing channel drives forward even with zero LOS rate
     first = await edge.update(
         320.0, 240.0, 0.02, _telemetry(z=70.0)
     )
-    assert first == pytest.approx((0.0, 0.0, 0.0))
+    assert first == pytest.approx((25.0, 0.0, 0.0))
 
     # offset pixel creates LOS motion -> non-zero PN acceleration
     second = await edge.update(
         420.0, 240.0, 0.04, _telemetry(z=70.0)
     )
     assert second is not None
+    assert second[0] > 0.0
     assert max(abs(component) for component in second) > 1e-6
 
     # below the cue floor, the vertical command must lift to the floor
