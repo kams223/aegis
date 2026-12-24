@@ -21,6 +21,7 @@ import random
 import logging
 import math
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from aegis.core.types import (
     DroneRole,
@@ -30,6 +31,7 @@ from aegis.core.types import (
     UnifiedTrack,
 )
 from aegis.engagement.callback import EngagementCallback
+from aegis.fleet.adapters.aegis_native import AegisNativeDrone
 from aegis.iff.crypto_beacon import generate_beacon
 from aegis.runtime.composition import build_system
 from aegis.runtime.config import (
@@ -482,15 +484,41 @@ class SimulationRunner:
 
         Health comes first: the degradation level decides what this cycle
         is allowed to attempt, and the failsafe decides which vehicles
-        may be tasked at all.
+        may be tasked at all.  Native vehicles are advanced by exactly
+        one fusion period of physics, so their motion cannot depend on
+        host timer jitter.
         """
 
+        await self._step_native_drones(self._period)
         self.degradation.evaluate(now_utc)
 
         await self._run_failsafe(now_utc)
 
         self.scenario.advance(self._period)
         self._inject_ground_truth()
+
+    @staticmethod
+    def _native_drone(drone: Any) -> AegisNativeDrone | None:
+        """Return the native simulation backend inside authority wrappers."""
+
+        candidate = drone
+        seen: set[int] = set()
+
+        while candidate is not None and id(candidate) not in seen:
+            if isinstance(candidate, AegisNativeDrone):
+                return candidate
+            seen.add(id(candidate))
+            candidate = getattr(candidate, "_inner", None)
+
+        return None
+
+    async def _step_native_drones(self, dt: float) -> None:
+        """Advance every deterministic native vehicle by *dt* seconds."""
+
+        for drone in self.components.drones.values():
+            native = self._native_drone(drone)
+            if native is not None:
+                await native.step_simulation(dt)
 
     def _inject_ground_truth(self) -> None:
         """Give every synthetic sensor this cycle's ground truth."""
@@ -957,6 +985,14 @@ class SimulationRunner:
         for drone_id, drone in self.components.drones.items():
             spec = self.components.drone_configs[drone_id]
 
+            native = self._native_drone(drone)
+
+            # SimulationRunner owns native physics. Stop the standalone
+            # wall-clock loop before connect so no step is taken outside
+            # the deterministic per-cycle schedule.
+            if native is not None:
+                await native.suspend_simulation()
+
             await drone.connect()
 
             # starting a session is the act that grants Aegis control
@@ -991,6 +1027,9 @@ class SimulationRunner:
             self.components.authority.drop_all("session end")
             for drone in self.components.drones.values():
                 await drone.disconnect()
+                native = self._native_drone(drone)
+                if native is not None:
+                    await native.resume_simulation()
 
         return self.build_report(duration)
 

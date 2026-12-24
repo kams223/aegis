@@ -171,23 +171,45 @@ class AegisNativeDrone(DroneInterface):
 
         # background update task
         self._update_task: asyncio.Task[None] | None = None
+        self._manual_stepping = False
 # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
 
     async def connect(self) -> None:
         self._connected = True
-        self._update_task = asyncio.create_task(self._sim_loop())
+        if not self._manual_stepping and self._update_task is None:
+            self._update_task = asyncio.create_task(self._sim_loop())
 
     async def disconnect(self) -> None:
         self._connected = False
-        if self._update_task is not None:
-            self._update_task.cancel()
-            try:
-                await self._update_task
-            except asyncio.CancelledError:
-                pass
-            self._update_task = None
+        await self._stop_update_task()
+
+    async def _stop_update_task(self) -> None:
+        task = self._update_task
+        self._update_task = None
+
+        if task is None:
+            return
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def suspend_simulation(self) -> None:
+        """Stop the automatic 50 Hz loop for caller-driven stepping."""
+
+        self._manual_stepping = True
+        await self._stop_update_task()
+
+    async def resume_simulation(self) -> None:
+        """Restore the standalone wall-clock 50 Hz fallback."""
+
+        self._manual_stepping = False
+        if self._connected and self._update_task is None:
+            self._update_task = asyncio.create_task(self._sim_loop())
 
     # ------------------------------------------------------------------
     # telemetry
@@ -370,7 +392,9 @@ class AegisNativeDrone(DroneInterface):
 
         if self._edge_controller is None:
             self._edge_controller = EdgeTerminalController(
-                self, self._camera_intrinsics
+                self,
+                self._camera_intrinsics,
+                max_vertical_speed_mps=self._max_climb_mps,
             )
 
         self._edge_controller.receive_cue(
@@ -432,6 +456,38 @@ class AegisNativeDrone(DroneInterface):
     # ------------------------------------------------------------------
     # simulation helpers
     # ------------------------------------------------------------------
+
+    async def step_simulation(
+        self, dt: float, substeps: int = 5
+    ) -> None:
+        """Advance flight dynamics and terminal guidance deterministically.
+
+        The wall-clock loop advances one 0.02 s step per wake-up, which
+        makes physics lag behind a slow event loop.  A simulation runner
+        instead calls this method once per fused cycle and gets an exact
+        number of substeps regardless of timer jitter.  Manual stepping
+        takes ownership away from the automatic loop.
+        """
+
+        dt = float(dt)
+        if not math.isfinite(dt) or dt < 0.0:
+            raise ValueError("dt must be finite and non-negative")
+        if float(substeps) != int(substeps) or int(substeps) < 1:
+            raise ValueError("substeps must be a positive integer")
+
+        substep_count = int(substeps)
+
+        if self._update_task is not None:
+            await self.suspend_simulation()
+
+        if dt == 0.0:
+            return
+
+        step_dt = dt / substep_count
+
+        for _ in range(substep_count):
+            await self._edge_step(step_dt)
+            self._sim_step(step_dt)
 
     async def _sim_loop(self) -> None:
         """Simulate flight dynamics and the onboard terminal loop at 50 Hz."""

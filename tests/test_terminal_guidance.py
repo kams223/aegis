@@ -538,6 +538,114 @@ async def test_native_velocity_command_supersedes_goto_target():
     assert drone._vx > 0.0
 
 
+async def test_native_step_simulation_advances_exact_substeps():
+    drone = _native_interceptor()
+    await drone.suspend_simulation()
+    await drone.connect()
+    await drone.goto(100.0, 0.0, 50.0, speed=10.0)
+
+    step_dts: list[float] = []
+    original_step = drone._sim_step
+
+    def record_step(dt: float) -> None:
+        step_dts.append(dt)
+        original_step(dt)
+
+    drone._sim_step = record_step
+
+    try:
+        await drone.step_simulation(0.1)
+
+        assert step_dts == pytest.approx([0.02] * 5)
+        assert drone._x > 0.0
+        # Manual stepping must not leave the wall-clock fallback running.
+        assert drone._update_task is None
+    finally:
+        await drone.disconnect()
+
+
+async def test_step_simulation_takes_over_from_connected_wall_loop():
+    drone = _native_interceptor()
+    await drone.connect()
+    assert drone._update_task is not None
+
+    try:
+        await drone.step_simulation(0.1)
+        assert drone._update_task is None
+        assert drone._manual_stepping is True
+    finally:
+        await drone.disconnect()
+
+
+async def test_native_wall_clock_loop_remains_for_standalone_use():
+    drone = _native_interceptor()
+    await drone.connect()
+
+    try:
+        assert drone._update_task is not None
+        await drone.goto(100.0, 0.0, 50.0, speed=10.0)
+        await asyncio.sleep(0.2)
+        assert drone._x > 0.0
+    finally:
+        await drone.disconnect()
+
+    assert drone._update_task is None
+
+
+async def test_simulation_runner_steps_native_drones_per_cycle():
+    config = _camera_only_native_config()
+    scenario = Scenario(
+        name="deterministic-native",
+        description="no targets; verify deterministic physics stepping",
+        duration_s=0.5,
+        targets=[],
+    )
+    runner = SimulationRunner(
+        scenario,
+        mode="advisory",
+        operator="none",
+        designate="none",
+        config=config,
+    )
+    native_candidates = [
+        SimulationRunner._native_drone(drone)
+        for drone in runner.components.drones.values()
+    ]
+    native = [
+        drone for drone in native_candidates if drone is not None
+    ]
+    assert native
+
+    calls: dict[int, list[tuple[float, int]]] = {
+        id(drone): [] for drone in native
+    }
+
+    for drone in native:
+        original_step = drone.step_simulation
+
+        async def record_step(
+            dt: float,
+            substeps: int = 5,
+            *,
+            _drone=drone,
+            _original=original_step,
+        ) -> None:
+            calls[id(_drone)].append((dt, substeps))
+            assert _drone._update_task is None
+            await _original(dt, substeps)
+
+        drone.step_simulation = record_step
+
+    await runner.run(0.5)
+
+    assert all(calls.values())
+    for values in calls.values():
+        assert all(
+            dt == pytest.approx(0.1) and substeps == 5
+            for dt, substeps in values
+        )
+
+
 async def test_edge_watchdog_stops_on_expiry_and_revoke():
     drone = _native_interceptor()
     intrinsics = PinholeIntrinsics(500.0, 500.0, 320.0, 240.0)

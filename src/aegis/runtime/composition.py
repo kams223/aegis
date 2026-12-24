@@ -479,7 +479,8 @@ def build_drone(
             spec.params.get("max_accel_mps2", 15.0)
         ),
         max_climb_mps=float(
-            spec.params.get("max_climb_mps", 8.0)
+            # Native simulation default; site configs may override it.
+            spec.params.get("max_climb_mps", 12.0)
         ),
         max_descent_mps=float(
             spec.params.get("max_descent_mps", 6.0)
