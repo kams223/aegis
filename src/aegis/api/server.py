@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from aegis.api.app import app
@@ -55,10 +55,13 @@ app.include_router(create_console_router(get_service))
 
 
 @app.get("/console", include_in_schema=False)
-def console_redirect() -> RedirectResponse:
-    """Send the operator to the console page."""
+def console_page() -> FileResponse:
+    """Serve the operator console as explicitly UTF-8 HTML."""
 
-    return RedirectResponse(url="/dashboard/console.html")
+    return FileResponse(
+        STATIC_DIRECTORY / "console.html",
+        media_type="text/html; charset=utf-8",
+    )
 
 
 app.mount(

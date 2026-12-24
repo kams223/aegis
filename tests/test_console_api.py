@@ -461,7 +461,7 @@ def test_unknown_engagement_returns_404(client, service):
     assert response.status_code == 404
 
 
-def test_console_page_redirect():
+def test_console_page_is_served_as_utf8_html():
     from aegis.api.server import app as server_app
 
     with TestClient(server_app) as server_client:
@@ -469,5 +469,12 @@ def test_console_page_redirect():
             "/console", follow_redirects=False
         )
 
-    assert response.status_code in {302, 307}
-    assert response.headers["location"] == "/dashboard/console.html"
+    assert response.status_code == 200
+    assert (
+        response.headers["content-type"]
+        == "text/html; charset=utf-8"
+    )
+    assert response.text.lstrip().startswith("<!DOCTYPE html>")
+    head = response.text.split("<head>", 1)[1].lstrip()
+    assert head.startswith('<meta charset="utf-8" />')
+    assert "Aegis Operator Console" in response.text

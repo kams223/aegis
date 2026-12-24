@@ -29,6 +29,17 @@ def test_generation_command_check_and_explicit_output(tmp_path):
     assert target.read_bytes() == (CONSOLE / 'src/data/session.json').read_bytes()
 
 
+def test_html_entries_declare_utf8_charset_first():
+    for path in (
+        ROOT / 'src/aegis/api/static/console.html',
+        CONSOLE / 'index.html',
+        CONSOLE / 'live.html',
+    ):
+        html = path.read_text(encoding='utf-8')
+        head = html.split('<head>', 1)[1].lstrip()
+        assert head.startswith('<meta charset="utf-8" />'), path
+
+
 def test_frontend_isolated_assets_and_no_external_runtime_services():
     html = (CONSOLE / 'index.html').read_text()
     assert "connect-src 'none'" in html and 'https://' not in html
