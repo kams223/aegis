@@ -645,6 +645,8 @@ def _build_commands(
         "approve",
         "--designate",
         "none",
+        "--duration",
+        str(arguments.duration),
     ]
     environments["aegis-runtime"] = environment
 
@@ -715,6 +717,7 @@ def _print_plan(
     *,
     gz_boot_delay: float | None = None,
     heartbeat_timeout: float | None = None,
+    duration: float | None = None,
 ) -> None:
     print("Aegis multi-vehicle SITL plan")
     if gz_boot_delay is not None:
@@ -723,6 +726,8 @@ def _print_plan(
         print(
             f"  MAVLink heartbeat timeout: {heartbeat_timeout:g}s"
         )
+    if duration is not None:
+        print(f"  Aegis runtime duration: {duration:g}s")
     for upstream, clients in FANOUT_ROUTES.items():
         print(
             f"  MAVLink fanout {upstream} -> "
@@ -797,6 +802,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--duration",
+        type=float,
+        default=120.0,
+        metavar="SECONDS",
+        help=(
+            "Aegis runtime simulation duration passed to aegis.runtime "
+            "(default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
         "--camera-only",
         action="store_true",
         help="launch camera_bridge.py only (skip radar_bridge.py)",
@@ -837,6 +852,13 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.heartbeat_timeout < 0:
         print(
             "--heartbeat-timeout must be zero or positive",
+            file=sys.stderr,
+        )
+        return 2
+
+    if arguments.duration <= 0:
+        print(
+            "--duration must be positive",
             file=sys.stderr,
         )
         return 2
@@ -892,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
                 environments,
                 gz_boot_delay=arguments.gz_boot_delay,
                 heartbeat_timeout=arguments.heartbeat_timeout,
+                duration=arguments.duration,
             )
         finally:
             runtime_config_path.unlink(missing_ok=True)
@@ -1028,11 +1051,18 @@ def main(argv: list[str] | None = None) -> int:
             for name, process in children:
                 code = process.poll()
                 if code is not None:
-                    print(
-                        f"[launcher] {name} exited with code {code}; "
-                        "stopping all",
-                        file=sys.stderr,
-                    )
+                    if name == "aegis-runtime" and code == 0:
+                        print(
+                            "[launcher] aegis-runtime finished; "
+                            "stopping remaining simulations",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[launcher] {name} exited with code {code}; "
+                            "stopping all",
+                            file=sys.stderr,
+                        )
                     stop_event.set()
                     break
             stop_event.wait(0.5)

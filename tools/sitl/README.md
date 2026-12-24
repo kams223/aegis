@@ -54,7 +54,9 @@ The launcher starts, in order:
 - `fly_hostiles.py`, which flies `hostile_1` inbound;
 - `python -m aegis.edge` as the interceptor companion daemon;
 - `python -m aegis.runtime` with a generated copy of
-  `configs/sitl-full.json` whose fleet links use the dedicated ports.
+  `configs/sitl-full.json` whose fleet links use the dedicated ports,
+  running for `--duration` seconds (default `120`) before exiting with
+  its summary report.
 
 Useful flags:
 
@@ -62,6 +64,7 @@ Useful flags:
 python tools/sitl/launch_multi_sitl.py --dry-run --headless
 python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" \
     --gz-boot-delay 8 --heartbeat-timeout 60
+python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" --duration 180
 python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" --camera-only
 ```
 
@@ -70,9 +73,17 @@ port mapping without starting anything. `--gz-boot-delay` (default `5`
 seconds) spaces the standalone Gazebo joiners. `--heartbeat-timeout`
 (default `45` seconds) aborts startup before bridges or the runtime are
 launched if any PX4 endpoint never emits a MAVLink `HEARTBEAT`.
+`--duration` (default `120` seconds) is passed to `aegis.runtime` so the
+run exits cleanly with its summary after the requested simulated time.
 `--camera-only` omits the radar bridge. The default edge camera source for
 this SITL launch is `simulated` (a truth-based optical projection); set
 `--edge-camera` to a real camera URL or `none` for passive cue-only mode.
+
+The SITL operating volume is a `[-1000, 1000] m` polygon with
+`min_altitude_m: -5.0` and `max_altitude_m: 150.0`. The small negative
+ground tolerance keeps pad telemetry (`z = 0`, possibly a few centimetres
+below due to EKF noise) inside the volume during arming and takeoff, while
+still containing the `sentinel_1` and `interceptor_1` spawn points.
 
 `configs/sitl-full.json` keeps the `600,600,320,240` calibration for both
 vehicles in its `onboard_cameras` metadata with `source: "none"`. The C2

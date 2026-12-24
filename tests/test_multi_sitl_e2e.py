@@ -46,6 +46,18 @@ def test_sitl_full_config_matches_bridges_and_safety_bounds():
     }
     assert config.terrain is not None
     assert config.terrain.safety_margin_m == pytest.approx(30.0)
+    assert config.operating_volume is not None
+    for point in (
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, -0.0),
+        (15.0, 0.0, 0.0),
+        (0.0, 0.0, -4.9),
+        (900.0, 0.0, 149.0),
+    ):
+        assert config.operating_volume.contains(*point)
+    assert not config.operating_volume.contains(0.0, 0.0, -5.1)
+    assert not config.operating_volume.contains(0.0, 0.0, 150.1)
+    assert not config.operating_volume.contains(1001.0, 0.0, 50.0)
     assert config.engagement.require_human_confirmation is True
     assert config.engagement.allow_kinetic_autonomous is False
     assert config.controllers.engagement_range_m == pytest.approx(12.0)
@@ -59,6 +71,25 @@ def test_sitl_full_config_matches_bridges_and_safety_bounds():
         assert intrinsics.cy == pytest.approx(240.0)
 
 
+def test_live_sitl_sentinel_has_truth_observer():
+    from aegis.runtime.config import SystemConfig
+    from aegis.runtime.scenario import get_scenario
+    from aegis.runtime.simulator import SimulationRunner
+
+    config = SystemConfig.from_file(
+        ROOT / "configs" / "sitl-full.json"
+    )
+    runner = SimulationRunner(
+        get_scenario("live"),
+        config=config,
+    )
+    sentinel = runner.components.sentinel_controller
+
+    assert sentinel is not None
+    assert sentinel.onboard_observer is not None
+    assert runner.components.onboard_cameras == {}
+
+
 def test_launcher_dry_run_lists_three_vehicles_and_roles(
     tmp_path, capsys
 ):
@@ -70,6 +101,8 @@ def test_launcher_dry_run_lists_three_vehicles_and_roles(
             "1.5",
             "--heartbeat-timeout",
             "12",
+            "--duration",
+            "42",
             "--px4-dir",
             str(tmp_path / "missing-px4"),
         ]
@@ -79,6 +112,8 @@ def test_launcher_dry_run_lists_three_vehicles_and_roles(
     output = capsys.readouterr().out
     assert "Gazebo stagger delay: 1.5s" in output
     assert "MAVLink heartbeat timeout: 12s" in output
+    assert "Aegis runtime duration: 42s" in output
+    assert "--duration 42.0" in output
     assert "PX4_SYS_AUTOSTART=4001" in output
     assert "PX4_GZ_STANDALONE=0" in output
     assert output.count("PX4_GZ_STANDALONE=1") == 2
@@ -101,6 +136,7 @@ def test_launcher_barrier_defaults():
 
     assert arguments.gz_boot_delay == pytest.approx(5.0)
     assert arguments.heartbeat_timeout == pytest.approx(45.0)
+    assert arguments.duration == pytest.approx(120.0)
 
 
 def test_joiners_are_explicit_gazebo_standalone_instances(tmp_path):
@@ -151,6 +187,10 @@ def test_fanout_runtime_config_rewrites_fleet_connections(tmp_path):
     assert fleet["interceptor_1"]["params"]["connection"] == (
         "udp:127.0.0.1:14641"
     )
+    assert set(document["onboard_cameras"]) == {
+        "sentinel_1",
+        "interceptor_1",
+    }
     original = {drone["drone_id"]: drone for drone in config["fleet"]}
     assert original["sentinel_1"]["params"]["connection"] == (
         "udp:127.0.0.1:14540"
@@ -180,6 +220,8 @@ def test_consumer_commands_use_dedicated_fanout_ports(tmp_path):
     assert "udp:127.0.0.1:14644" in commands["radar-bridge"]
     assert "udp:127.0.0.1:14645" in commands["camera-bridge"]
     assert str(runtime_config) in commands["aegis-runtime"]
+    assert "--duration" in commands["aegis-runtime"]
+    assert "120.0" in commands["aegis-runtime"]
     for role in (
         "camera-bridge",
         "radar-bridge",
