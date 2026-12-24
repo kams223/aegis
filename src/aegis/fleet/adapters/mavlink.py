@@ -58,6 +58,9 @@ MAV_CMD_DO_SET_MODE = 176
 MAV_CMD_USER_1 = 31000
 MAV_CMD_USER_2 = 31001
 
+MAV_COMP_ID_ALL = 0
+MAV_COMP_ID_ONBOARD_COMPUTER = 191
+
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 
 # PX4 custom main mode. ArduPilot has its own numbering; a vendor adapter
@@ -169,7 +172,10 @@ class MavlinkLink(Protocol):
     """What the adapter needs from a transport."""
 
     def command_long(
-        self, command: int, params: Sequence[float]
+        self,
+        command: int,
+        params: Sequence[float],
+        target_component: int | None = None,
     ) -> None: ...
 
     def position_target_ned(
@@ -301,16 +307,25 @@ class PyMavlinkLink:
     # -- outbound -----------------------------------------------------
 
     def command_long(
-        self, command: int, params: Sequence[float]
+        self,
+        command: int,
+        params: Sequence[float],
+        target_component: int | None = None,
     ) -> None:
         values = list(params)[:7]
 
         while len(values) < 7:
             values.append(0.0)
 
+        component = (
+            self.target_component
+            if target_component is None
+            else int(target_component)
+        )
+
         self._mav.mav.command_long_send(
             self.target_system,
-            self.target_component,
+            component,
             command,
             0,
             *values,
@@ -702,7 +717,11 @@ class MAVLinkDrone(DroneInterface):
     async def send_terminal_cue(
         self, cue: TerminalPursuitCue
     ) -> None:
-        """Serialize a terminal cue as MAV_CMD_USER_1 for a companion.
+        """Serialize a terminal cue as MAV_CMD_USER_1 for the companion.
+
+        The command is addressed to companion component 191, not PX4's
+        autopilot component 1, so the flight controller does not warn on
+        an intentionally companion-owned command.
 
         Parameters: target east, target north, target up (ENU metres),
         closing speed (m/s), terrain altitude floor (ENU metres),
@@ -717,7 +736,8 @@ class MAVLinkDrone(DroneInterface):
         if link is None:
             link = self._require_link()
 
-        link.command_long(
+        self._command_long_to_companion(
+            link,
             MAV_CMD_USER_1,
             (
                 float(cue.target_enu_pos[0]),
@@ -730,13 +750,38 @@ class MAVLinkDrone(DroneInterface):
             ),
         )
 
+    @staticmethod
+    def _command_long_to_companion(
+        link: MavlinkLink,
+        command: int,
+        params: Sequence[float],
+    ) -> None:
+        """Address a terminal command to the onboard companion component.
+
+        PX4's commander owns component 1 and logs unsupported-command
+        warnings for USER_1/USER_2.  The companion daemon is component
+        191; older/recording links that predate the target override fall
+        back to their two-argument method.
+        """
+
+        try:
+            link.command_long(
+                command,
+                params,
+                target_component=MAV_COMP_ID_ONBOARD_COMPUTER,
+            )
+        except TypeError:
+            link.command_long(command, params)
+
     async def revoke_terminal_cue(self) -> None:
         self._terminal_cue = None
 
         if self._link is not None:
             try:
-                self._link.command_long(
-                    MAV_CMD_USER_2, (0.0,) * 7
+                self._command_long_to_companion(
+                    self._link,
+                    MAV_CMD_USER_2,
+                    (0.0,) * 7,
                 )
             except Exception:  # noqa: BLE001 - revoke still clears locally
                 logger.exception(

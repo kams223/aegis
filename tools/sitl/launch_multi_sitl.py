@@ -50,6 +50,10 @@ class Vehicle:
     port: int
     pose: str
 
+    @property
+    def system_id(self) -> int:
+        return self.instance + 1
+
 
 VEHICLES = (
     Vehicle("sentinel_1", 0, 14540, "0,0,0"),
@@ -76,6 +80,15 @@ FANOUT_ROUTES: dict[int, tuple[int, ...]] = {
         HOSTILE_CAMERA_PORT,
     ),
 }
+
+MAV_PARAM_TYPE_INT32 = 6
+MAV_PARAM_TYPE_REAL32 = 9
+PX4_SITL_PARAMETER_OVERRIDES: tuple[
+    tuple[str, float, int], ...
+] = (
+    ("COM_OF_LOSS_T", 5.0, MAV_PARAM_TYPE_REAL32),
+    ("COM_LOW_BAT_ACT", 0.0, MAV_PARAM_TYPE_INT32),
+)
 
 
 def _python_environment() -> dict[str, str]:
@@ -245,6 +258,49 @@ def _open_heartbeat_listener(port: int) -> Any:
     )
 
 
+def _send_px4_parameters(connections: Mapping[int, Any]) -> None:
+    """Send the WSL2-safe PX4 SITL timeouts over the ready listeners."""
+
+    sent = 0
+
+    for vehicle in VEHICLES:
+        connection = connections.get(vehicle.port)
+        mav = getattr(connection, "mav", None)
+        param_set_send = getattr(mav, "param_set_send", None)
+
+        if not callable(param_set_send):
+            continue
+
+        try:
+            for name, value, param_type in PX4_SITL_PARAMETER_OVERRIDES:
+                param_set_send(
+                    vehicle.system_id,
+                    1,
+                    name.encode("ascii"),
+                    float(value),
+                    param_type,
+                )
+        except Exception as error:  # noqa: BLE001 - startup fail closed
+            raise RuntimeError(
+                f"could not send SITL parameters to {vehicle.name} "
+                f"on UDP {vehicle.port}: {error}"
+            ) from error
+
+        sent += 1
+        print(
+            f"[launcher] sent PX4 SITL parameters to {vehicle.name} "
+            f"on UDP {vehicle.port}",
+            flush=True,
+        )
+
+    if sent:
+        print(
+            f"[launcher] PX4 SITL parameters applied on {sent} links "
+            "(COM_OF_LOSS_T=5.0, COM_LOW_BAT_ACT=0)",
+            flush=True,
+        )
+
+
 def _wait_for_heartbeats(
     ports: Sequence[int],
     *,
@@ -256,9 +312,10 @@ def _wait_for_heartbeats(
 ) -> list[int]:
     """Wait for one MAVLink HEARTBEAT from every PX4 UDP endpoint.
 
-    The listeners are passive (they do not send a GCS heartbeat) and are
-    always closed before returning so the runtime, edge daemon, and hostile
-    driver can take over the ports.
+    The listeners are passive while the barrier is pending. Once every PX4
+    is ready, the WSL2-safe SITL parameters are sent back over those same
+    listener sockets, then all listeners are closed before returning so
+    the runtime, edge daemon, and hostile driver can take over the ports.
     """
 
     port_list = list(ports)
@@ -326,6 +383,7 @@ def _wait_for_heartbeats(
                     min(poll_interval_s, max(0.0, deadline - now))
                 )
 
+        _send_px4_parameters(connections)
         print(
             f"[launcher] all {len(port_list)} PX4 MAVLink endpoints "
             "reported ready",

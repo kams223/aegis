@@ -47,7 +47,9 @@ The launcher starts, in order:
 - `interceptor_1` and `hostile_1` with `PX4_GZ_STANDALONE=1`, each after
   `--gz-boot-delay` seconds, so they join the running Gazebo world;
 - a passive MAVLink heartbeat check on ports `14540`/`14541`/`14542`,
-  bounded by `--heartbeat-timeout` (default `45` seconds);
+  bounded by `--heartbeat-timeout` (default `45` seconds); once all three
+  are ready it sends `COM_OF_LOSS_T=5.0` and `COM_LOW_BAT_ACT=0` to each
+  PX4 instance before closing the readiness listeners;
 - a bidirectional in-process MAVLink fanout proxy on `14540`/`14541`/
   `14542`, with one dedicated local port per consumer;
 - `camera_bridge.py` and `radar_bridge.py` for the ground sensors;
@@ -99,7 +101,10 @@ that vehicle; commands from those consumers are forwarded back to PX4's
 source address. This prevents multiple bridges/daemons from stealing or
 contending for the same `udp:127.0.0.1:1454X` socket. Consumer processes
 run with `AEGIS_MAVLINK_UDP_LISTEN=1`, which makes their same `udp:`
-connection strings bind their private local ports.
+connection strings bind their private local ports. C2 addresses terminal
+`MAV_CMD_USER_1`/`USER_2` grants to companion component `191`
+(`MAV_COMP_ID_ONBOARD_COMPUTER`); the edge link accepts component `191`
+or broadcast component `0`.
 
 | Endpoint | Purpose |
 |---|---|

@@ -383,8 +383,14 @@ class FakeMessage:
         return self._kind
 
 
-def _command_message(command: int, params: tuple[float, ...]) -> FakeMessage:
+def _command_message(
+    command: int,
+    params: tuple[float, ...],
+    *,
+    target_component: int = 191,
+) -> FakeMessage:
     fields = {f"param{index}": value for index, value in enumerate(params, 1)}
+    fields["target_component"] = target_component
     return FakeMessage("COMMAND_LONG", command=command, **fields)
 
 
@@ -444,6 +450,26 @@ async def test_daemon_receives_user_1_from_pymavlink_link_and_streams_ned():
         link.last_velocity_setpoint[0]
     )
     assert link.last_velocity_setpoint is not None
+
+
+def test_pymavlink_link_accepts_companion_and_broadcast_terminal_commands():
+    fake = FakeMav()
+    params = (100.0, 20.0, 50.0, 18.0, 30.0, 500.0, 0.0)
+    fake.inbound.extend(
+        [
+            _command_message(31000, params, target_component=191),
+            _command_message(31000, params, target_component=0),
+            _command_message(31000, params, target_component=1),
+        ]
+    )
+    link = PyMavlinkEdgeLink(mav=fake)
+
+    link.poll()
+
+    assert fake.acks == [(31000, 0), (31000, 0)]
+    assert link.take_cue() is not None
+    assert link.take_cue() is not None
+    assert link.take_cue() is None
 
 
 def test_pymavlink_link_parses_cues_acks_and_converts_velocity():

@@ -306,10 +306,19 @@ def test_udp_fanout_proxy_broadcasts_and_forwards_commands():
     probe.close()
 
 
+class _FakeMav:
+    def __init__(self) -> None:
+        self.param_sets: list[tuple] = []
+
+    def param_set_send(self, *args) -> None:
+        self.param_sets.append(args)
+
+
 class _FakeHeartbeatConnection:
-    def __init__(self, *, ready: bool) -> None:
+    def __init__(self, *, ready: bool, mav=None) -> None:
         self._ready = ready
         self.closed = False
+        self.mav = mav
 
     def recv_match(self, *, type=None, blocking=False):
         if self._ready:
@@ -337,6 +346,31 @@ def test_heartbeat_barrier_waits_for_all_and_closes_listeners():
     )
 
     assert ready == [14540, 14541, 14542]
+    assert all(connection.closed for connection in connections.values())
+
+
+def test_heartbeat_barrier_configures_px4_sitl_loss_timeouts():
+    connections = {}
+
+    def factory(port: int):
+        connection = _FakeHeartbeatConnection(
+            ready=True, mav=_FakeMav()
+        )
+        connections[port] = connection
+        return connection
+
+    launch_multi_sitl._wait_for_heartbeats(
+        [14540, 14541, 14542],
+        timeout_s=1.0,
+        poll_interval_s=0.001,
+        listener_factory=factory,
+    )
+
+    for port, system_id in ((14540, 1), (14541, 2), (14542, 3)):
+        assert connections[port].mav.param_sets == [
+            (system_id, 1, b"COM_OF_LOSS_T", 5.0, 9),
+            (system_id, 1, b"COM_LOW_BAT_ACT", 0.0, 6),
+        ]
     assert all(connection.closed for connection in connections.values())
 
 

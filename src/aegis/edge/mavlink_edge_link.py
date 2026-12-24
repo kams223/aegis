@@ -26,6 +26,8 @@ from aegis.fleet.adapters.mavlink import (
     MAV_CMD_DO_SET_MODE,
     MAV_CMD_USER_1,
     MAV_CMD_USER_2,
+    MAV_COMP_ID_ALL,
+    MAV_COMP_ID_ONBOARD_COMPUTER,
     MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
     PX4_CUSTOM_MAIN_MODE_OFFBOARD,
     enu_to_ned,
@@ -464,6 +466,22 @@ class PyMavlinkEdgeLink:
 
     def _handle_command_long(self, message: Any) -> None:
         command = int(getattr(message, "command", -1))
+        target_component = getattr(message, "target_component", None)
+
+        if target_component is not None:
+            try:
+                target_component = int(target_component)
+            except (TypeError, ValueError):
+                return
+
+            if target_component not in (
+                MAV_COMP_ID_ALL,
+                MAV_COMP_ID_ONBOARD_COMPUTER,
+            ):
+                # Terminal cues belong to the onboard computer (or a
+                # broadcast), not to PX4's autopilot component 1.
+                return
+
         params = self._params(message)
 
         if command == MAV_CMD_USER_1:

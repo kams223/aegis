@@ -60,6 +60,7 @@ from aegis.runtime.triangulation import CameraBearing
 class RecordingLink:
     def __init__(self, state: MavlinkTelemetry | None = None):
         self.commands: list[tuple[int, tuple]] = []
+        self.command_components: list[int | None] = []
         self.setpoints: list[dict] = []
         self.velocity_setpoints: list[dict] = []
         self.state = state or MavlinkTelemetry(
@@ -72,8 +73,9 @@ class RecordingLink:
             battery_pct=80.0,
         )
 
-    def command_long(self, command, params):
+    def command_long(self, command, params, target_component=None):
         self.commands.append((command, tuple(params)))
+        self.command_components.append(target_component)
 
     def position_target_ned(
         self, north_m, east_m, down_m, vn, ve, vd, yaw_deg
@@ -605,6 +607,7 @@ async def test_mavlink_terminal_cue_uses_user_commands():
 
     command, params = link.commands[-1]
     assert command == MAV_CMD_USER_1
+    assert link.command_components[-1] == 191
     assert params[0] == pytest.approx(100.0)
     assert params[1] == pytest.approx(20.0)
     assert params[2] == pytest.approx(70.0)
@@ -616,6 +619,7 @@ async def test_mavlink_terminal_cue_uses_user_commands():
 
     command, params = link.commands[-1]
     assert command == MAV_CMD_USER_2
+    assert link.command_components[-1] == 191
     assert params == (0.0,) * 7
     assert drone.terminal_cue is None
 
