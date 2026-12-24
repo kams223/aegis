@@ -62,6 +62,13 @@ class MultiSiteService:
     async def stop(self, site_id: str) -> dict[str, Any]:
         return await self.service(site_id).emergency_stop()
 
+    async def camera_frame(
+        self, site_id: str, drone_id: str, **kwargs: Any
+    ):
+        return await self.service(site_id).camera_frame(
+            drone_id, **kwargs
+        )
+
     async def shutdown(self) -> None:
         for service in self._services.values():
             await service.shutdown()

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import { Card } from '../components';
-import { TelemetryTimeline } from './TelemetryTimeline';
+import { TelemetryTimeline } from './TelemetryTimeline.tsx';
 import { FIELD_NAMES, loadTelemetrySnapshot, MAX_TELEMETRY_BYTES } from './telemetry';
 import type { FieldValue, TelemetrySnapshot, VehicleResult } from './telemetry';
 

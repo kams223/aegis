@@ -12,7 +12,7 @@ async function main() {
     throw Error('Usage: sensor-replay.mjs --domain DOMAIN --evaluation-ns NS --stale-after-ns NS LOCAL_INSPECTION.json [SECOND.json]');
   const texts: string[] = [];
   for (const path of positionals) {
-    if (/^(?:[a-z]+:|\\\\)/i.test(path)) throw Error('Local file required');
+    if (/^(?:[a-z][a-z0-9+.-]+:|\\\\)/i.test(path)) throw Error('Local file required');
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await file.stat();

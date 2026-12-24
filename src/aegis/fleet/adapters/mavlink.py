@@ -794,6 +794,24 @@ class MAVLinkDrone(DroneInterface):
         return self._terminal_cue
 
     @property
+    def flight_mode(self) -> str:
+        """Expose the last MAVLink mode reported by the autopilot."""
+
+        link = self._link
+        if link is None:
+            return "UNKNOWN"
+        return str(getattr(link, "flight_mode", "UNKNOWN"))
+
+    @property
+    def pilot_override_latched(self) -> bool:
+        """True when the transport reports a latched pilot takeover."""
+
+        link = self._link
+        return bool(
+            getattr(link, "pilot_override_latched", False)
+        )
+
+    @property
     def onboard_camera(self) -> Any:
         """The camera pipeline exposed for this vehicle's edge controller."""
 

@@ -16,9 +16,11 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import JSONResponse, Response
 
 from aegis.runtime.service import (
     AegisService,
+    CameraStreamUnavailable,
     NoActiveSession,
     ServiceError,
     SessionAlreadyRunning,
@@ -85,6 +87,40 @@ def create_console_router(
     async def snapshot() -> dict[str, Any]:
         service = service_factory()
         return await service.snapshot()
+
+    @router.get(
+        "/vehicles/{drone_id}/camera/frame",
+        dependencies=authorized,
+    )
+    async def vehicle_camera_frame(
+        drone_id: str,
+        format: str = "jpeg",
+        accept: str | None = Header(default=None),
+    ):
+        service = service_factory()
+        metadata = format.strip().lower() in ("json", "metadata") or (
+            accept is not None
+            and "application/json" in accept.lower()
+            and "image/jpeg" not in accept.lower()
+        )
+
+        try:
+            result = await service.camera_frame(
+                drone_id, metadata=metadata
+            )
+        except CameraStreamUnavailable as error:
+            raise HTTPException(
+                status_code=404, detail=str(error)
+            ) from error
+
+        if metadata:
+            return JSONResponse(result)
+
+        return Response(
+            content=result["content"],
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @router.get("/sessions", dependencies=authorized)
     def sessions(limit: int = 50) -> dict[str, Any]:

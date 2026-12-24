@@ -1,5 +1,25 @@
 import type { Session, Snapshot } from './models';
 
+export { LiveSnapshotError, validateLiveSnapshot } from './tactical/schema';
+export type {
+  AirspaceZone,
+  AxisVariance,
+  CameraDetection,
+  CameraFrameMetadata,
+  CameraStatus,
+  EngagementSummary,
+  EnuPoint,
+  EnuVelocity,
+  GuidancePhase,
+  LiveSnapshot,
+  PendingApproval,
+  SentinelLockState,
+  TacticalTrack,
+  TacticalVehicle,
+  ThreatFactor,
+  ThreatRationale,
+} from './tactical/models';
+
 type Shape = Record<string, string>;
 const review = '=unreviewed|under_review|reviewed|dismissed';
 const connection = '=offline|recorded|unknown';
