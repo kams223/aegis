@@ -433,6 +433,23 @@ class AegisNativeDrone(DroneInterface):
         return self._sim_clock_s
 
     @property
+    def flight_mode(self) -> str:
+        """Expose the mode an operator should see for the native sim."""
+
+        if (
+            self._terminal_cue is not None
+            or self._velocity_override is not None
+        ):
+            return "OFFBOARD"
+        return "AUTO.LOITER"
+
+    @property
+    def pilot_override_latched(self) -> bool:
+        """Native simulation has no physical pilot override."""
+
+        return False
+
+    @property
     def edge_controller(self) -> EdgeTerminalController | None:
         return self._edge_controller
 

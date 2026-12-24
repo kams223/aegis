@@ -13,9 +13,10 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import JSONResponse, Response
 
 from aegis.runtime.multi_site import MultiSiteService
-from aegis.runtime.service import ServiceError
+from aegis.runtime.service import CameraStreamUnavailable, ServiceError
 from aegis.runtime.sites import UnknownSite
 
 DEFAULT_TOKEN_ENV = "AEGIS_CONSOLE_TOKEN"
@@ -107,6 +108,46 @@ def create_sites_router(
     async def site_snapshot(site_id: str) -> dict[str, Any]:
         return await _await_site(
             service_factory(), site_id, "snapshot"
+        )
+
+    @router.get(
+        "/{site_id}/vehicles/{drone_id}/camera/frame",
+        dependencies=authorized,
+    )
+    async def site_camera_frame(
+        site_id: str,
+        drone_id: str,
+        format: str = "jpeg",
+        accept: str | None = Header(default=None),
+    ):
+        service = service_factory()
+        _require_site(service, site_id)
+        metadata = format.strip().lower() in ("json", "metadata") or (
+            accept is not None
+            and "application/json" in accept.lower()
+            and "image/jpeg" not in accept.lower()
+        )
+
+        try:
+            result = await service.camera_frame(
+                site_id, drone_id, metadata=metadata
+            )
+        except CameraStreamUnavailable as error:
+            raise HTTPException(
+                status_code=404, detail=str(error)
+            ) from error
+        except UnknownSite as error:
+            raise HTTPException(
+                status_code=404, detail=f"unknown site {error.args[0]!r}"
+            ) from error
+
+        if metadata:
+            return JSONResponse(result)
+
+        return Response(
+            content=result["content"],
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
         )
 
     # ------------------------------------------------------------------

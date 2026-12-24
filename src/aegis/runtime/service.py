@@ -12,8 +12,10 @@ over this class.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
+import math
 import os
 import time
 import uuid
@@ -23,6 +25,9 @@ from pathlib import Path
 from typing import Any
 
 from aegis.core.types import IffStatus, TrackStatus
+from aegis.fleet.fleet_manager import TaskType
+from aegis.fleet.models import GuidancePhase
+from aegis.perception.camera_preview import encode_jpeg
 from aegis.runtime.config import SystemConfig
 from aegis.runtime.scenario import Scenario, get_scenario
 from aegis.runtime.simulator import (
@@ -61,6 +66,10 @@ class UnknownEngagement(ServiceError):
     """Raised when an engagement id is not known."""
 
 
+class CameraStreamUnavailable(ServiceError):
+    """Raised when a vehicle has no camera stream to preview."""
+
+
 class OperatorCommandRejected(ServiceError):
     """An operator command was refused; nothing changed."""
 
@@ -68,6 +77,79 @@ class OperatorCommandRejected(ServiceError):
         self.reason = reason
         self.detail = detail or {}
         super().__init__(reason)
+
+
+def _zone_payload(zone: Any) -> dict[str, Any]:
+    return {
+        "name": zone.name,
+        "zone_type": zone.zone_type.value,
+        "vertices": [
+            [float(x), float(y)] for x, y in zone.vertices
+        ],
+        "min_altitude_m": float(zone.min_altitude_m),
+        "max_altitude_m": (
+            None
+            if math.isinf(float(zone.max_altitude_m))
+            else float(zone.max_altitude_m)
+        ),
+    }
+
+
+def _threat_payload(
+    runner: SimulationRunner | None,
+    track_id: str | None,
+) -> dict[str, Any] | None:
+    if runner is None or track_id is None:
+        return None
+
+    track = runner.components.track_manager.tracks.get(track_id)
+    if track is None:
+        return None
+
+    assessment = getattr(runner, "_assessments", {}).get(track_id)
+    factors: dict[str, Any] = {}
+
+    if assessment is not None:
+        factors = {
+            "classification": {
+                "score": round(
+                    float(assessment.classification_score), 3
+                ),
+                "rationale": assessment.classification_rationale,
+            },
+            "airspace": {
+                "score": round(
+                    float(assessment.airspace_violation_score), 3
+                ),
+                "rationale": assessment.airspace_rationale,
+            },
+            "trajectory": {
+                "score": round(
+                    float(assessment.trajectory_score), 3
+                ),
+                "rationale": assessment.trajectory_rationale,
+            },
+            "size": {
+                "score": round(float(assessment.size_score), 3),
+                "rationale": "",
+            },
+            "behavior": {
+                "score": round(
+                    float(assessment.behavior_score), 3
+                ),
+                "rationale": "",
+            },
+        }
+
+    return {
+        "track_id": track.track_id,
+        "score": round(float(track.threat_score), 3),
+        "level": track.threat_level.name,
+        "summary": (
+            "" if assessment is None else str(assessment.summary)
+        ),
+        "factors": factors,
+    }
 
 
 class AegisService:
@@ -381,6 +463,149 @@ class AegisService:
     # snapshot
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _camera_pipeline(
+        runner: SimulationRunner, drone_id: str
+    ) -> Any | None:
+        cameras = getattr(
+            runner.components, "onboard_cameras", {}
+        ) or {}
+        pipeline = cameras.get(drone_id)
+        if pipeline is not None:
+            return pipeline
+
+        drone = runner.components.drones.get(drone_id)
+        return getattr(drone, "onboard_camera", None)
+
+    @staticmethod
+    def _camera_status(pipeline: Any | None) -> dict[str, Any]:
+        if pipeline is None:
+            return {
+                "active": False,
+                "fps": 0.0,
+                "last_error": None,
+                "detections": [],
+            }
+
+        status = getattr(pipeline, "status", None)
+        if callable(status):
+            result = status()
+            if isinstance(result, dict):
+                error = result.get("last_error")
+                detections = result.get("detections")
+                return {
+                    "active": bool(result.get("active", False)),
+                    "fps": round(
+                        float(result.get("fps", 0.0)), 2
+                    ),
+                    "last_error": (
+                        None if error is None else str(error)
+                    ),
+                    "detections": (
+                        list(detections)
+                        if isinstance(detections, (list, tuple))
+                        else []
+                    ),
+                }
+
+        records = getattr(pipeline, "detection_records", None)
+        detections = (
+            list(records()) if callable(records) else []
+        )
+        error = getattr(pipeline, "last_error", None)
+
+        return {
+            "active": bool(
+                getattr(pipeline, "active", False)
+                or getattr(pipeline, "is_running", False)
+            ),
+            "fps": round(float(getattr(pipeline, "fps", 0.0)), 2),
+            "last_error": None if error is None else str(error),
+            "detections": detections,
+        }
+
+    @staticmethod
+    def _sentinel_lock_state(
+        runner: SimulationRunner, drone_id: str
+    ) -> tuple[str, str | None]:
+        marker = f"{drone_id}_gimbal"
+
+        for track in (
+            runner.components.track_manager.tracks.values()
+        ):
+            if marker in track.contributing_sensors:
+                return "locked", track.track_id
+
+        task = runner.components.fleet.get_task(drone_id)
+
+        if (
+            task is not None
+            and task.task_type is TaskType.INVESTIGATE
+        ):
+            return "investigating", task.target_id
+
+        return "idle", None
+
+    @staticmethod
+    def _guidance_phase(
+        runner: SimulationRunner,
+        drone: Any,
+        drone_id: str,
+        role: str,
+    ) -> str:
+        edge = getattr(drone, "edge_controller", None)
+
+        if getattr(drone, "pilot_override_latched", False) or getattr(
+            edge, "pilot_override_latched", False
+        ):
+            return "pilot_override"
+
+        if role != "interceptor":
+            return "idle"
+
+        controller = runner.components.interceptor_controller
+        phase = (
+            None
+            if controller is None
+            else controller.guidance_phase.get(drone_id)
+        )
+        cue = getattr(drone, "terminal_cue", None)
+
+        if phase is GuidancePhase.TERMINAL_HANDOFF:
+            if cue is None:
+                return "deadman_hold"
+            if edge is None or getattr(edge, "state", None) == "ACTIVE":
+                return "terminal_handoff"
+            return "deadman_hold"
+
+        if phase is GuidancePhase.MID_COURSE:
+            return "mid_course"
+
+        if cue is not None:
+            return "terminal_handoff"
+
+        return "idle"
+
+    @staticmethod
+    def _track_range(
+        runner: SimulationRunner,
+        telemetry: Any,
+        track_id: str | None,
+    ) -> float | None:
+        if track_id is None:
+            return None
+
+        track = runner.components.track_manager.tracks.get(track_id)
+        if track is None:
+            return None
+
+        distance = math.sqrt(
+            (track.x - telemetry.x) ** 2
+            + (track.y - telemetry.y) ** 2
+            + (track.z - telemetry.z) ** 2
+        )
+        return round(float(distance), 1)
+
     async def snapshot(self) -> dict[str, Any]:
         """Return everything an operator console needs to render."""
 
@@ -402,6 +627,15 @@ class AegisService:
                 "metrics": None,
                 "pending_approvals": 0,
                 "pending": [],
+                "operating_volume": (
+                    _zone_payload(self.config.operating_volume)
+                    if self.config.operating_volume is not None
+                    else None
+                ),
+                "geofences": [
+                    _zone_payload(zone)
+                    for zone in self.config.geofences
+                ],
             }
 
         tracks = []
@@ -425,6 +659,18 @@ class AegisService:
                         "vy": round(track.vy, 1),
                         "vz": round(track.vz, 1),
                     },
+                    "covariance": {
+                        "position": {
+                            "x": round(track.var_x, 2),
+                            "y": round(track.var_y, 2),
+                            "z": round(track.var_z, 2),
+                        },
+                        "velocity": {
+                            "x": round(track.var_vx, 2),
+                            "y": round(track.var_vy, 2),
+                            "z": round(track.var_vz, 2),
+                        },
+                    },
                     "observations": track.observation_count,
                     "locked_by": runner.operator_intents.locked_by(
                         track.track_id
@@ -442,14 +688,52 @@ class AegisService:
         tracks.sort(key=lambda item: -item["threat_score"])
 
         fleet = []
+        controller = runner.components.interceptor_controller
 
         for drone_id, drone in runner.components.drones.items():
             telemetry = await drone.get_telemetry()
+            role = drone.role.value
+            task = runner.components.fleet.get_task(drone_id)
+
+            sentinel_lock: str | None = None
+            lock_track_id: str | None = None
+
+            if role == "sentinel":
+                sentinel_lock, lock_track_id = (
+                    self._sentinel_lock_state(runner, drone_id)
+                )
+
+            if role == "sentinel" and sentinel_lock == "locked":
+                target_track_id = lock_track_id
+            elif task is not None:
+                target_track_id = task.target_id
+            elif role == "interceptor":
+                cue = getattr(drone, "terminal_cue", None)
+                target_track_id = (
+                    cue.track_id if cue is not None else None
+                )
+            else:
+                target_track_id = None
+
+            flight_mode = getattr(drone, "flight_mode", None)
+            if not flight_mode:
+                edge = getattr(drone, "edge_controller", None)
+                active_edge = (
+                    getattr(edge, "state", None) == "ACTIVE"
+                    or getattr(drone, "terminal_cue", None) is not None
+                )
+                flight_mode = (
+                    "OFFBOARD" if active_edge else "AUTO.LOITER"
+                )
+
+            camera_pipeline = self._camera_pipeline(
+                runner, drone_id
+            )
 
             fleet.append(
                 {
                     "drone_id": drone_id,
-                    "role": drone.role.value,
+                    "role": role,
                     "state": telemetry.state.value,
                     "position": {
                         "x": round(telemetry.x, 1),
@@ -457,6 +741,35 @@ class AegisService:
                         "z": round(telemetry.z, 1),
                     },
                     "battery_pct": round(telemetry.battery_pct, 1),
+                    "authority": (
+                        runner.components.authority.get(
+                            drone_id
+                        ).value
+                    ),
+                    "flight_mode": flight_mode,
+                    "guidance_phase": self._guidance_phase(
+                        runner, drone, drone_id, role
+                    ),
+                    "target_track_id": target_track_id,
+                    "target_range_m": self._track_range(
+                        runner, telemetry, target_track_id
+                    ),
+                    "handoff_range_m": (
+                        float(controller.handoff_range_m)
+                        if role == "interceptor"
+                        and controller is not None
+                        else None
+                    ),
+                    "engagement_range_m": (
+                        float(controller.engagement_range_m)
+                        if role == "interceptor"
+                        and controller is not None
+                        else None
+                    ),
+                    "sentinel_lock_state": sentinel_lock,
+                    "camera_status": self._camera_status(
+                        camera_pipeline
+                    ),
                 }
             )
 
@@ -465,6 +778,7 @@ class AegisService:
         for record in (
             runner.components.engagements.all_records()
         ):
+            threat = _threat_payload(runner, record.track_id)
             engagements.append(
                 {
                     "engagement_id": record.engagement_id,
@@ -473,10 +787,61 @@ class AegisService:
                     "countermeasure": record.countermeasure.value,
                     "state": record.state.value,
                     "result_summary": record.result_summary,
+                    "threat": threat,
+                    "threat_score": (
+                        None if threat is None else threat["score"]
+                    ),
+                    "threat_level": (
+                        None if threat is None else threat["level"]
+                    ),
+                    "threat_rationale": (
+                        None if threat is None else threat["summary"]
+                    ),
+                    "threat_factors": (
+                        None if threat is None else threat["factors"]
+                    ),
                 }
             )
 
         health = runner.runtime.health
+        pending_items = []
+
+        for pending in runner.operator_console.get_pending():
+            record = runner.components.engagements.get(
+                pending.engagement_id
+            )
+            threat = _threat_payload(runner, pending.track_id)
+            pending_items.append(
+                {
+                    "engagement_id": pending.engagement_id,
+                    "track_id": pending.track_id,
+                    "interceptor_id": pending.interceptor_id,
+                    "countermeasure": (
+                        None
+                        if record is None
+                        else record.countermeasure.value
+                    ),
+                    "seconds_remaining": max(
+                        0.0,
+                        round(
+                            pending.timeout_at_utc - time.time(), 1
+                        ),
+                    ),
+                    "threat": threat,
+                    "threat_score": (
+                        None if threat is None else threat["score"]
+                    ),
+                    "threat_level": (
+                        None if threat is None else threat["level"]
+                    ),
+                    "threat_rationale": (
+                        None if threat is None else threat["summary"]
+                    ),
+                    "threat_factors": (
+                        None if threat is None else threat["factors"]
+                    ),
+                }
+            )
 
         return {
             "state": self._state,
@@ -503,23 +868,97 @@ class AegisService:
             "fleet": fleet,
             "engagements": engagements,
             "metrics": runner.metrics.build().to_dict(),
-            "pending_approvals": len(
-                runner.operator_console.get_pending()
+            "pending_approvals": len(pending_items),
+            "pending": pending_items,
+            "operating_volume": (
+                _zone_payload(runner.config.operating_volume)
+                if runner.config.operating_volume is not None
+                else None
             ),
-            "pending": [
-                {
-                    "engagement_id": pending.engagement_id,
-                    "track_id": pending.track_id,
-                    "interceptor_id": pending.interceptor_id,
-                    "seconds_remaining": max(
-                        0.0,
-                        round(
-                            pending.timeout_at_utc - time.time(), 1
-                        ),
-                    ),
-                }
-                for pending in runner.operator_console.get_pending()
+            "geofences": [
+                _zone_payload(zone)
+                for zone in runner.config.geofences
             ],
+        }
+
+    # ------------------------------------------------------------------
+    # camera preview
+    # ------------------------------------------------------------------
+
+    async def camera_frame(
+        self,
+        drone_id: str,
+        *,
+        metadata: bool = False,
+    ) -> dict[str, Any]:
+        """Return the latest camera preview for *drone_id*.
+
+        The default is an annotated JPEG. ``metadata=True`` returns the
+        detection metadata together with a base64 preview so a browser
+        can draw its own overlay without a second round trip.
+        """
+
+        runner = self._runner
+        if runner is None:
+            raise CameraStreamUnavailable(
+                f"no camera stream available for vehicle {drone_id!r}"
+            )
+
+        pipeline = self._camera_pipeline(runner, drone_id)
+        if pipeline is None:
+            raise CameraStreamUnavailable(
+                f"no camera stream available for vehicle {drone_id!r}"
+            )
+
+        frame = getattr(pipeline, "latest_frame", None)
+        if frame is None:
+            raise CameraStreamUnavailable(
+                f"camera for vehicle {drone_id!r} has not produced a frame yet"
+            )
+
+        records = getattr(pipeline, "detection_records", None)
+        detections = (
+            list(records()) if callable(records) else []
+        )
+        camera = self._camera_status(pipeline)
+        image = getattr(frame, "image", frame)
+        shape = getattr(image, "shape", None)
+        width = int(shape[1]) if shape is not None and len(shape) > 1 else None
+        height = int(shape[0]) if shape is not None and len(shape) > 0 else None
+
+        try:
+            if metadata:
+                preview = encode_jpeg(
+                    frame, annotate=False
+                )
+                encoded = base64.b64encode(preview).decode(
+                    "ascii"
+                )
+                return {
+                    "content_type": "application/json",
+                    "drone_id": drone_id,
+                    "image_base64": encoded,
+                    "preview_base64": encoded,
+                    "media_type": "image/jpeg",
+                    "width": width,
+                    "height": height,
+                    "camera": camera,
+                    "detections": detections,
+                }
+
+            content = encode_jpeg(
+                frame, detections, annotate=True
+            )
+        except (RuntimeError, ValueError) as error:
+            raise CameraStreamUnavailable(
+                f"camera preview for vehicle {drone_id!r} is unavailable: {error}"
+            ) from error
+
+        return {
+            "content_type": "image/jpeg",
+            "content": content,
+            "drone_id": drone_id,
+            "camera": camera,
         }
 
     # ------------------------------------------------------------------

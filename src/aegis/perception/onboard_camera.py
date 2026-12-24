@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -219,6 +220,9 @@ class OnboardCameraPipeline:
         self._last_pixel: tuple[float, float] | None = None
         self._running = False
         self._task: asyncio.Task | None = None
+        self._latest_frame: Any | None = None
+        self._latest_detections: tuple[Any, ...] = ()
+        self._frame_times: deque[float] = deque(maxlen=120)
 
     # ------------------------------------------------------------------
     # state / timing
@@ -231,6 +235,92 @@ class OnboardCameraPipeline:
     @property
     def frame_source(self) -> Any:
         return self._frame_source
+
+    @property
+    def latest_frame(self) -> Any | None:
+        """The most recent source image, ready for preview encoding."""
+
+        return self._latest_frame
+
+    @property
+    def latest_detections(self) -> tuple[Any, ...]:
+        """All raw detections from the most recent processed frame."""
+
+        return self._latest_detections
+
+    @property
+    def fps(self) -> float:
+        """Measured processing rate over the retained frame window."""
+
+        times = self._frame_times
+        if len(times) < 2:
+            return 0.0
+        span = times[-1] - times[0]
+        if span <= 0.0:
+            return 0.0
+        return (len(times) - 1) / span
+
+    @property
+    def active(self) -> bool:
+        """Whether the camera task is live or produced a recent frame."""
+
+        if self._running:
+            return True
+        if not self._frame_times:
+            return False
+        return (time.monotonic() - self._frame_times[-1]) <= 1.0
+
+    def detection_records(self) -> list[dict[str, Any]]:
+        """Serialize current detections into the console wire shape."""
+
+        records: list[dict[str, Any]] = []
+
+        for detection in self._latest_detections:
+            records.append(
+                {
+                    "label": str(
+                        getattr(detection, "label", "object")
+                    ),
+                    "confidence": round(
+                        float(getattr(detection, "confidence", 0.0)),
+                        3,
+                    ),
+                    "u_px": round(
+                        float(getattr(detection, "u_px", 0.0)), 2
+                    ),
+                    "v_px": round(
+                        float(getattr(detection, "v_px", 0.0)), 2
+                    ),
+                    "width_px": round(
+                        float(
+                            getattr(detection, "width_px", 0.0)
+                        ),
+                        2,
+                    ),
+                    "height_px": round(
+                        float(
+                            getattr(detection, "height_px", 0.0)
+                        ),
+                        2,
+                    ),
+                }
+            )
+
+        return records
+
+    def status(self) -> dict[str, Any]:
+        """Return the snapshot camera status for the operator console."""
+
+        return {
+            "active": self.active,
+            "fps": round(self.fps, 2),
+            "last_error": (
+                None
+                if self.last_error is None
+                else str(self.last_error)
+            ),
+            "detections": self.detection_records(),
+        }
 
     @property
     def last_detection(self) -> PixelDetection | None:
@@ -337,7 +427,17 @@ class OnboardCameraPipeline:
             time.time() if timestamp_utc is None else float(timestamp_utc)
         )
 
-        detections = self.detector.detect(frame)
+        image = getattr(frame, "image", frame)
+        self._latest_frame = image
+        self._frame_times.append(now_monotonic)
+
+        try:
+            detections = tuple(self.detector.detect(image))
+        except Exception:
+            self._latest_detections = ()
+            raise
+
+        self._latest_detections = detections
         selected = self._select(detections)
 
         if selected is None:

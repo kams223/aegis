@@ -477,7 +477,8 @@ python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| GET | `/console/api/snapshot` | Tracks, fleet, engagements, health, session state |
+| GET | `/console/api/snapshot` | Tracks, tactical fleet fields, zones, engagements, health, session state |
+| GET | `/console/api/vehicles/{drone_id}/camera/frame` | Latest annotated JPEG seeker frame (or `?format=json` metadata + base64 preview) |
 | GET | `/console/api/sessions` | Recorded sessions, newest first |
 | GET | `/console/api/sessions/{id}` | One session |
 | GET | `/console/api/sessions/{id}/engagements` | Persisted engagements for a session |
@@ -505,7 +506,8 @@ The world-model API and its dashboards described under
 [Offline validation pipeline](#offline-validation-pipeline) are served
 from the same process.
 
-**Not yet implemented:** WebSocket streaming (the console polls at 1 Hz),
+**Not yet implemented:** WebSocket streaming (the console polls snapshots at
+2 Hz and the selected seeker preview at 4 Hz),
 and retention — session rows accumulate. The world-model API remains
 unauthenticated and should stay on loopback.
 
@@ -891,7 +893,7 @@ are not lost:
 - Several modules reach into private drone attributes (`_x`, `_y`, `_z`) instead of telemetry.
 - `engagement.callback` updates the track's engagement state only to `QUEUED`; the record moves on, the track does not.
 - Sensor health is recorded, reported, and now constrains behaviour through the degradation policy; there is no automatic *repair*, so a lost sensor stays lost until it recovers.
-- The console polls at 1 Hz; WebSocket streaming is not implemented.
+- The console polls snapshots at 2 Hz and seeker previews at 4 Hz; WebSocket streaming is not implemented.
 - Runtime session rows accumulate without a retention policy.
 - `tests/sim_demo.py` is a legacy script: it now runs, but it duplicates the simulator and keeps a scripted designation shortcut.
 

@@ -4,15 +4,20 @@ The console is the only part of Aegis whose control routes can change
 what the system does, so authentication is tested before behaviour.
 """
 
+import base64
 import os
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from aegis.api.console_routes import create_console_router
+from aegis.perception.detector import Detection2D, StubDetector
+from aegis.perception.onboard_camera import OnboardCameraPipeline
 from aegis.runtime.config import (
     DEFAULT_RUNTIME_CONFIG_PATH,
     SystemConfig,
@@ -139,6 +144,214 @@ def test_idle_snapshot(client):
     assert body["state"] == "idle"
     assert body["tracks"] == []
     assert body["engagements"] == []
+    assert body["fleet"] == []
+    assert "operating_volume" in body
+    assert "geofences" in body
+
+
+def test_snapshot_vehicles_expose_tactical_fields(
+    client, service
+):
+    response = client.post(
+        "/console/api/session/start",
+        headers=_auth(),
+        json={
+            "scenario": "intruder",
+            "mode": "advisory",
+            "duration_s": 5.0,
+        },
+    )
+    assert response.status_code == 200
+
+    snapshot = client.get(
+        "/console/api/snapshot", headers=_auth()
+    ).json()
+
+    assert "operating_volume" in snapshot
+    assert snapshot["geofences"]
+    if snapshot["operating_volume"] is not None:
+        assert snapshot["operating_volume"]["vertices"]
+    fleet = {
+        vehicle["drone_id"]: vehicle
+        for vehicle in snapshot["fleet"]
+    }
+
+    phases = {
+        "idle",
+        "mid_course",
+        "terminal_handoff",
+        "deadman_hold",
+        "pilot_override",
+    }
+    lock_states = {"idle", "investigating", "locked"}
+
+    for vehicle in fleet.values():
+        assert vehicle["guidance_phase"] in phases
+        assert "target_track_id" in vehicle
+        assert "target_range_m" in vehicle
+        assert "handoff_range_m" in vehicle
+        assert "engagement_range_m" in vehicle
+        assert vehicle["authority"] in {
+            "safe",
+            "aegis",
+            "manual",
+        }
+        assert vehicle["flight_mode"]
+        camera = vehicle["camera_status"]
+        assert set(camera) == {
+            "active",
+            "fps",
+            "last_error",
+            "detections",
+        }
+        assert isinstance(camera["active"], bool)
+        assert isinstance(camera["fps"], (int, float))
+        assert camera["last_error"] is None or isinstance(
+            camera["last_error"], str
+        )
+        assert isinstance(camera["detections"], list)
+
+    assert fleet["sentinel_01"]["sentinel_lock_state"] in lock_states
+    assert fleet["interceptor_01"]["sentinel_lock_state"] is None
+
+
+def test_camera_frame_requires_a_token(client):
+    response = client.get(
+        "/console/api/vehicles/interceptor_01/camera/frame"
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_camera_frame_is_404_without_a_stream(client):
+    response = client.get(
+        "/console/api/vehicles/interceptor_01/camera/frame",
+        headers=_auth(),
+    )
+
+    assert response.status_code == 404
+    assert "camera stream" in response.json()["detail"]
+
+
+def test_live_console_assets_expose_tactical_surfaces():
+    root = Path(__file__).resolve().parents[1]
+    html = (
+        root / "src" / "aegis" / "api" / "static" / "console.html"
+    ).read_text(encoding="utf-8")
+    script = (
+        root / "src" / "aegis" / "api" / "static" / "console.js"
+    ).read_text(encoding="utf-8")
+
+    for element_id in (
+        "tactical-map",
+        "camera-vehicle",
+        "camera-canvas",
+        "fleet-cards",
+        "roe-bar",
+    ):
+        assert f'id="{element_id}"' in html
+
+    for marker in (
+        "renderTacticalMap",
+        "renderFleetCards",
+        "renderRoeBar",
+        "refreshCamera",
+        "/camera/frame?format=json",
+        "/emergency-stop",
+    ):
+        assert marker in script
+
+
+def test_camera_frame_returns_jpeg_and_metadata(
+    client, service
+):
+    response = client.post(
+        "/console/api/session/start",
+        headers=_auth(),
+        json={
+            "scenario": "intruder",
+            "mode": "advisory",
+            "duration_s": 5.0,
+        },
+    )
+    assert response.status_code == 200
+
+    runner = service.runner
+    assert runner is not None
+
+    pipeline = OnboardCameraPipeline(
+        StubDetector(
+            [
+                Detection2D(
+                    u_px=32.0,
+                    v_px=24.0,
+                    label="drone",
+                    confidence=0.95,
+                    width_px=18.0,
+                    height_px=10.0,
+                )
+            ]
+        )
+    )
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    frame[:, :, 1] = 80
+    pipeline.process_frame(frame)
+    runner.components.drones[
+        "interceptor_01"
+    ].bind_onboard_camera(pipeline)
+
+    jpeg = client.get(
+        "/console/api/vehicles/interceptor_01/camera/frame",
+        headers=_auth(),
+    )
+
+    assert jpeg.status_code == 200
+    assert jpeg.headers["content-type"] == "image/jpeg"
+    assert jpeg.content.startswith(b"\xff\xd8")
+    assert len(jpeg.content) > 100
+
+    metadata = client.get(
+        "/console/api/vehicles/interceptor_01/camera/frame",
+        headers=_auth(),
+        params={"format": "json"},
+    )
+
+    assert metadata.status_code == 200
+    payload = metadata.json()
+    assert payload["drone_id"] == "interceptor_01"
+    assert payload["width"] == 64
+    assert payload["height"] == 48
+    assert payload["detections"][0]["label"] == "drone"
+    assert base64.b64decode(
+        payload["image_base64"]
+    ).startswith(b"\xff\xd8")
+
+    negotiated = client.get(
+        "/console/api/vehicles/interceptor_01/camera/frame",
+        headers={
+            **_auth(),
+            "Accept": "application/json",
+        },
+    )
+    assert negotiated.status_code == 200
+    assert negotiated.headers["content-type"].startswith(
+        "application/json"
+    )
+
+    snapshot = client.get(
+        "/console/api/snapshot", headers=_auth()
+    ).json()
+    interceptor = next(
+        vehicle
+        for vehicle in snapshot["fleet"]
+        if vehicle["drone_id"] == "interceptor_01"
+    )
+    assert interceptor["camera_status"]["active"] is True
+    assert (
+        interceptor["camera_status"]["detections"][0]["label"]
+        == "drone"
+    )
 
 
 def test_commands_need_a_session(client):

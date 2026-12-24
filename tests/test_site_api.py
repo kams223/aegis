@@ -12,6 +12,7 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from aegis.api.site_routes import create_sites_router  # noqa: E402
+from aegis.runtime.service import CameraStreamUnavailable  # noqa: E402
 from aegis.runtime.sites import UnknownSite  # noqa: E402
 
 TOKEN_ENV = "AEGIS_CONSOLE_TOKEN"
@@ -37,6 +38,25 @@ class FakeService:
 
     async def stop(self, site_id):
         return {"stopped": site_id}
+
+    async def camera_frame(self, site_id, drone_id, **kwargs):
+        if drone_id != "interceptor_01":
+            raise CameraStreamUnavailable(
+                f"no camera stream available for vehicle {drone_id!r}"
+            )
+
+        if kwargs.get("metadata"):
+            return {
+                "content_type": "application/json",
+                "drone_id": drone_id,
+                "image_base64": "AA==",
+            }
+
+        return {
+            "content_type": "image/jpeg",
+            "content": b"\xff\xd8\xff",
+            "drone_id": drone_id,
+        }
 
     def lock(self, site_id, track_id, operator=""):
         return {"track_id": track_id, "operator": operator}
@@ -114,6 +134,44 @@ def test_an_unknown_site_is_a_404(monkeypatch):
     )
 
     assert response.status_code == 404
+
+
+def test_a_site_camera_frame_is_returned(monkeypatch):
+    client = _client(monkeypatch)
+
+    response = client.get(
+        "/console/api/sites/alpha/vehicles/interceptor_01/camera/frame",
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.content.startswith(b"\xff\xd8")
+
+
+def test_a_site_camera_json_preview_is_returned(monkeypatch):
+    client = _client(monkeypatch)
+
+    response = client.get(
+        "/console/api/sites/alpha/vehicles/interceptor_01/camera/frame",
+        headers=_auth(),
+        params={"format": "json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["drone_id"] == "interceptor_01"
+
+
+def test_an_unavailable_site_camera_is_a_404(monkeypatch):
+    client = _client(monkeypatch)
+
+    response = client.get(
+        "/console/api/sites/alpha/vehicles/sentinel_01/camera/frame",
+        headers=_auth(),
+    )
+
+    assert response.status_code == 404
+    assert "camera stream" in response.json()["detail"]
 
 
 def test_a_lock_is_delegated_with_the_operator(monkeypatch):

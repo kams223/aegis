@@ -1,5 +1,6 @@
 fastapi
 numpy
+Pillow
 opencv-python
 pymavlink
 ultralytics

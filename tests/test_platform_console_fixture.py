@@ -34,6 +34,6 @@ def test_frontend_isolated_assets_and_no_external_runtime_services():
     assert "connect-src 'none'" in html and 'https://' not in html
     css = (CONSOLE / 'src/styles.css').read_text()
     assert '@import' not in css and 'url(' not in css
-    source = '\n'.join(path.read_text() for path in (CONSOLE / 'src').glob('*.tsx'))
+    source = '\n'.join(path.read_text(encoding='utf-8') for path in (CONSOLE / 'src').glob('*.tsx'))
     for forbidden in ('dangerouslySetInnerHTML', 'fetch(', 'XMLHttpRequest', 'WebSocket', 'serviceWorker', 'new Worker'):
         assert forbidden not in source
