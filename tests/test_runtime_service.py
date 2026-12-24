@@ -167,18 +167,40 @@ async def test_engagement_is_persisted(tmp_path):
         await service.start_session(
             scenario="intruder",
             mode="supervised",
-            duration_s=8.0,
+            duration_s=30.0,
             operator="approve",
             designate="zone",
         )
 
-        finished = await _wait_until(
-            lambda: service.state == "completed"
+        session_id = service.session_id
+        assert session_id is not None
+
+        # The engagement reaches its terminal state at roughly eight
+        # simulated seconds on a fast host. Shared CI runners can
+        # execute fewer 10 Hz cycles per wall second, so give the
+        # session generous headroom and wait for the terminal state to
+        # be written to the store rather than racing a short window.
+        def engagement_is_persisted() -> bool:
+            rows = service.list_engagements(session_id)
+            if not rows or rows[0]["state"] not in {
+                "success",
+                "failed",
+            }:
+                return False
+            events = {
+                event["event"]
+                for event in service.list_events(session_id)
+            }
+            return {"designated", "engaged", "confirmed"} <= events
+
+        persisted = await _wait_until(
+            engagement_is_persisted,
+            timeout=60.0,
         )
-        assert finished is True
+        assert persisted is True
 
         engagements = service.list_engagements(
-            service.session_id
+            session_id
         )
 
         assert len(engagements) == 1
@@ -188,7 +210,7 @@ async def test_engagement_is_persisted(tmp_path):
         }
         assert engagements[0]["state"] in {"success", "failed"}
 
-        events = service.list_events(service.session_id)
+        events = service.list_events(session_id)
         event_names = [event["event"] for event in events]
 
         assert "designated" in event_names
