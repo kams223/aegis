@@ -37,7 +37,7 @@ def test_c2_api_structure():
     print("  PASS test_c2_api_structure")
 
 
-def test_full_kill_chain():
+async def test_full_kill_chain():
     """End-to-end test: detect → classify → assess → engage → confirm."""
     from aegis.core.types import (
         Capability, CountermeasureType, DroneRole,
@@ -80,7 +80,7 @@ def test_full_kill_chain():
 
     # assign interceptor
     assigner = TaskAssigner(fm)
-    assignments = assigner.assign([track])
+    assignments = await assigner.assign([track])
     assert len(assignments) >= 1
     assert assignments[0][2] == TaskType.ENGAGE
 

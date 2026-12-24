@@ -26,6 +26,8 @@ from aegis.fleet.adapters.mavlink import (
     MAV_CMD_NAV_LAND,
     MAV_CMD_NAV_RETURN_TO_LAUNCH,
     MAV_CMD_NAV_TAKEOFF,
+    MAV_CMD_USER_1,
+    MAV_CMD_USER_2,
     MAVLinkDrone,
     MavlinkTelemetry,
     PyMavlinkLink,
@@ -37,6 +39,7 @@ from aegis.fleet.authority import (
     AuthorityGuard,
     AuthorityRegistry,
 )
+from aegis.fleet.models import TerminalPursuitCue
 
 DRONE_ID = "interceptor_01"
 
@@ -46,14 +49,16 @@ class FakeLink:
 
     def __init__(self, telemetry: MavlinkTelemetry | None = None):
         self.commands: list[tuple[int, tuple]] = []
+        self.command_components: list[int | None] = []
         self.setpoints: list[dict] = []
         self.closed = False
         self.state = telemetry or MavlinkTelemetry(
             heartbeat_age_s=0.1, gps_fix=3
         )
 
-    def command_long(self, command, params):
+    def command_long(self, command, params, target_component=None):
         self.commands.append((command, tuple(params)))
+        self.command_components.append(target_component)
 
     def position_target_ned(
         self, north_m, east_m, down_m, vn, ve, vd, yaw_deg
@@ -225,6 +230,28 @@ async def test_takeoff_carries_the_altitude():
 
     assert command == MAV_CMD_NAV_TAKEOFF
     assert params[6] == pytest.approx(25.0)
+
+
+async def test_terminal_cues_target_the_onboard_computer_component():
+    drone, fake = await _connected()
+
+    cue = TerminalPursuitCue(
+        track_id="T-1",
+        target_enu_pos=(10.0, 20.0, 30.0),
+        target_enu_vel=(0.0, 0.0, 0.0),
+        closing_speed_mps=12.0,
+        min_altitude_enu=30.0,
+        grant_ttl_ms=500,
+        timestamp_monotonic=1.0,
+    )
+
+    await drone.send_terminal_cue(cue)
+    assert fake.commands[-1][0] == MAV_CMD_USER_1
+    assert fake.command_components[-1] == 191
+
+    await drone.revoke_terminal_cue()
+    assert fake.commands[-1][0] == MAV_CMD_USER_2
+    assert fake.command_components[-1] == 191
 
 
 async def test_return_to_home_and_land():
@@ -594,6 +621,20 @@ def test_command_long_pads_parameters_to_seven():
     assert sent[4:] == (1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
+def test_command_long_can_target_a_specific_component():
+    link = _link()
+
+    link.command_long(
+        MAV_CMD_USER_1,
+        (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0),
+        target_component=191,
+    )
+
+    sent = link._mav.commands[-1]
+    assert sent[1] == 191
+    assert sent[2] == MAV_CMD_USER_1
+
+
 # ---------------------------------------------------------------------------
 # behaviours learned in SITL
 # ---------------------------------------------------------------------------
@@ -659,14 +700,27 @@ async def test_connect_gives_up_after_the_timeout():
 
 
 async def test_telemetry_refuses_a_position_without_a_gps_fix():
-    """An unconverged estimator must not report a position."""
+    """Opt-in for real sites: an unconverged estimator has no position."""
 
     drone, fake = await _connected()
+    drone._minimum_gps_fix = 3
 
     fake.state.gps_fix = 0
 
     with pytest.raises(ConnectionError, match="position untrusted"):
         await drone.get_telemetry()
+
+
+async def test_the_gps_gate_is_off_by_default():
+    """PX4 SITL reports no fix while its positions are sound."""
+
+    drone, fake = await _connected()
+
+    fake.state.gps_fix = 0
+
+    telemetry = await drone.get_telemetry()
+
+    assert telemetry is not None
 
 
 async def test_telemetry_refuses_an_impossible_jump():

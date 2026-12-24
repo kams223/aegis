@@ -68,12 +68,12 @@ class EngagementCallback:
     def make_callback(self) -> Callable:
         """Return a callback compatible with AegisRuntime."""
 
-        def callback(
+        async def callback(
             tracks: list[UnifiedTrack],
             drones: dict[str, DroneInterface],
             now_utc: float,
         ) -> None:
-            self.process_cycle(tracks, drones)
+            await self.process_cycle(tracks, drones)
 
         return callback
 
@@ -81,7 +81,7 @@ class EngagementCallback:
     # cycle
     # ------------------------------------------------------------------
 
-    def process_cycle(
+    async def process_cycle(
         self,
         tracks: list[UnifiedTrack],
         drones: dict[str, DroneInterface],
@@ -125,7 +125,7 @@ class EngagementCallback:
                 continue
 
             # assign interceptor
-            assignments = self._assigner.assign([track])
+            assignments = await self._assigner.assign([track])
             if not assignments:
                 continue
 

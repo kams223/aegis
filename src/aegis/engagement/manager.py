@@ -109,9 +109,19 @@ class EngagementManager:
     def complete(
         self, engagement_id: str, success: bool, summary: str = ""
     ) -> None:
-        """Mark engagement as complete."""
+        """Mark engagement as complete.
+
+        Success is only reachable from an approved or in-progress record:
+        a queued or awaiting-human engagement cannot be completed out
+        from under the approval step.
+        """
         record = self._records.get(engagement_id)
         if record:
+            if success and record.state not in (
+                EngagementState.APPROVED,
+                EngagementState.IN_PROGRESS,
+            ):
+                return
             record.state = (
                 EngagementState.SUCCESS
                 if success

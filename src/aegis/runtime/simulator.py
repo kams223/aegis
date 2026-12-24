@@ -16,10 +16,12 @@ physical system attached.
 from __future__ import annotations
 
 import asyncio
+import random
 
 import logging
 import math
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from aegis.core.types import (
     DroneRole,
@@ -29,6 +31,7 @@ from aegis.core.types import (
     UnifiedTrack,
 )
 from aegis.engagement.callback import EngagementCallback
+from aegis.fleet.adapters.aegis_native import AegisNativeDrone
 from aegis.iff.crypto_beacon import generate_beacon
 from aegis.runtime.composition import build_system
 from aegis.runtime.config import (
@@ -38,6 +41,7 @@ from aegis.runtime.config import (
 from aegis.runtime.degradation import DegradationPolicy
 from aegis.runtime.operator import OperatorIntentStore
 from aegis.runtime.recorder import SessionRecorder
+from aegis.runtime.onboard_observer import simulated_camera_bearing
 from aegis.world_model.terrain import TerrainGrid
 from aegis.runtime.evaluation import (
     MetricsCollector,
@@ -57,6 +61,10 @@ DESIGNATION_POLICIES = ("none", "zone")
 # received that target's beacon. This models an RF receiver attached to
 # the same platform; it is a simulation shortcut, not a sensor model.
 BEACON_ATTACH_RADIUS_M = 30.0
+
+# A track is matched to the nearest ground-truth target when a
+# countermeasure lands. This is a simulation shortcut, not a sensor.
+EFFECT_MATCH_RADIUS_M = 150.0
 
 
 @dataclass
@@ -79,6 +87,7 @@ class SimulationReport:
     max_threat_score: float = 0.0
     max_threat_level: str = ThreatLevel.NONE.name
     engagement_states: dict[str, int] = field(default_factory=dict)
+    effects: dict[str, int] = field(default_factory=dict)
     healthy: bool = True
     unhealthy_components: list[str] = field(default_factory=list)
     failsafe_events: list[dict] = field(default_factory=list)
@@ -118,6 +127,7 @@ class SimulationReport:
                 "max_level": self.max_threat_level,
             },
             "engagements": self.engagement_states,
+            "effects": self.effects,
             "failsafe": self.failsafe_events,
             "autonomy": self.autonomy,
             "health": {
@@ -170,6 +180,18 @@ class SimulationReport:
             ),
             f"engagements        {engagement_summary}",
             (
+                "effects            "
+                + (
+                    ", ".join(
+                        f"{name}={count}"
+                        for name, count in sorted(
+                            self.effects.items()
+                        )
+                    )
+                    or "none"
+                )
+            ),
+            (
                 f"autonomy           "
                 f"{self.autonomy.get('level', 'FULL')} "
                 f"({self.autonomy.get('healthy_sensors', '?')}/"
@@ -217,6 +239,7 @@ class SimulationRunner:
         designate: str = "none",
         config: SystemConfig | None = None,
         recorder: SessionRecorder | None = None,
+        onboard_observer=None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(
@@ -241,6 +264,8 @@ class SimulationRunner:
         self.operator = operator
         self.designate = designate
         self.recorder = recorder
+        self._onboard_observer = onboard_observer
+        self._observer_rng = random.Random(11)
 
         self._designated: set[str] = set()
         self._threat_levels: dict[str, str] = {}
@@ -259,13 +284,31 @@ class SimulationRunner:
 
         self.components = build_system(self.config)
 
-        # the controller must not fly into ground the survey can see
+        self._configured_observer = (
+            self.components.sentinel_controller.onboard_observer
+            if self.components.sentinel_controller is not None
+            else None
+        )
+
+        # simulated sentinels get a camera source unless a real gimbal
+        # observer was supplied explicitly or configured in onboarding
+        self._wire_sentinel_observer()
+
+        # the controllers must not fly into ground the survey can see
         if self.terrain is not None:
             controller = self.components.interceptor_controller
             controller.terrain = self.terrain
             controller.safety_margin_m = (
                 self.config.terrain.safety_margin_m
             )
+
+            sentinel = self.components.sentinel_controller
+
+            if sentinel is not None:
+                sentinel.terrain = self.terrain
+                sentinel.safety_margin_m = (
+                    self.config.terrain.safety_margin_m
+                )
         self._register_scenario_assets()
 
         self.runtime = AegisRuntime(self.config)
@@ -302,6 +345,66 @@ class SimulationRunner:
         )
 
         self._wire_callbacks()
+
+    # ------------------------------------------------------------------
+    # sentinel onboard observer
+    # ------------------------------------------------------------------
+
+    def bind_onboard_observer(self, observer) -> None:
+        """Bind a real gimbal-camera observer, or restore the default."""
+
+        self._onboard_observer = observer
+
+        if self.components.sentinel_controller is not None:
+            self.components.sentinel_controller.set_onboard_observer(
+                observer
+                or self._configured_observer
+                or self._simulated_onboard_observer
+            )
+
+    # explicit alias for binding a gimbal camera source
+    bind_gimbal_camera = bind_onboard_observer
+
+    def _wire_sentinel_observer(self) -> None:
+        sentinel = self.components.sentinel_controller
+
+        if sentinel is None:
+            return
+
+        sentinel.set_onboard_observer(
+            self._onboard_observer
+            or self._configured_observer
+            or self._simulated_onboard_observer
+        )
+
+    async def _simulated_onboard_observer(
+        self, drone_id, telemetry, track
+    ):
+        """Gimbal bearing from scripted truth, or the track when live."""
+
+        targets = self.scenario.observable_targets
+
+        if targets:
+            nearest = min(
+                targets,
+                key=lambda target: math.dist(
+                    (track.x, track.y, track.z),
+                    target.position,
+                ),
+            )
+            target_position = nearest.position
+        else:
+            # live scenario: there is no scripted truth to read, so the
+            # simulated gimbal is assumed to be pointed at the track
+            target_position = (track.x, track.y, track.z)
+
+        return simulated_camera_bearing(
+            origin=(telemetry.x, telemetry.y, telemetry.z),
+            target=target_position,
+            sigma_rad=0.005,
+            rng=self._observer_rng,
+            sensor_id=f"{drone_id}_gimbal",
+        )
 
     # ------------------------------------------------------------------
     # construction
@@ -381,15 +484,41 @@ class SimulationRunner:
 
         Health comes first: the degradation level decides what this cycle
         is allowed to attempt, and the failsafe decides which vehicles
-        may be tasked at all.
+        may be tasked at all.  Native vehicles are advanced by exactly
+        one fusion period of physics, so their motion cannot depend on
+        host timer jitter.
         """
 
+        await self._step_native_drones(self._period)
         self.degradation.evaluate(now_utc)
 
         await self._run_failsafe(now_utc)
 
         self.scenario.advance(self._period)
         self._inject_ground_truth()
+
+    @staticmethod
+    def _native_drone(drone: Any) -> AegisNativeDrone | None:
+        """Return the native simulation backend inside authority wrappers."""
+
+        candidate = drone
+        seen: set[int] = set()
+
+        while candidate is not None and id(candidate) not in seen:
+            if isinstance(candidate, AegisNativeDrone):
+                return candidate
+            seen.add(id(candidate))
+            candidate = getattr(candidate, "_inner", None)
+
+        return None
+
+    async def _step_native_drones(self, dt: float) -> None:
+        """Advance every deterministic native vehicle by *dt* seconds."""
+
+        for drone in self.components.drones.values():
+            native = self._native_drone(drone)
+            if native is not None:
+                await native.step_simulation(dt)
 
     def _inject_ground_truth(self) -> None:
         """Give every synthetic sensor this cycle's ground truth."""
@@ -415,7 +544,7 @@ class SimulationRunner:
         width = float(spec.params.get("image_width", 1920))
         height = float(spec.params.get("image_height", 1080))
 
-        for target in self.scenario.targets:
+        for target in self.scenario.observable_targets:
             pixel = sensor.enu_to_pixel(target.position)
 
             if pixel is None:
@@ -439,7 +568,7 @@ class SimulationRunner:
 
         cooperative = [
             target
-            for target in self.scenario.targets
+            for target in self.scenario.observable_targets
             if target.beacon_secret is not None
         ]
 
@@ -718,6 +847,56 @@ class SimulationRunner:
     # engagement reconciliation
     # ------------------------------------------------------------------
 
+    def _apply_countermeasure_effect(
+        self, record, track
+    ) -> str:
+        """Apply the countermeasure's effect to the ground-truth target.
+
+        The interceptor reports the command; this decides what the world
+        does about it. Jamming stops the target responding, capture holds
+        it, and a kinetic effect removes it from the sensed picture.
+        """
+
+        effects = {
+            "rf_jam": "jammed",
+            "net_capture": "captured",
+            "kinetic": "destroyed",
+        }
+        effect = effects.get(record.countermeasure.value)
+
+        if effect is None:
+            return "no effect modelled"
+
+        target = None
+        nearest = EFFECT_MATCH_RADIUS_M
+
+        for candidate in self.scenario.targets:
+            if candidate.effect is not None:
+                continue
+
+            distance = math.dist(
+                (track.x, track.y, track.z), candidate.position
+            )
+
+            if distance < nearest:
+                nearest = distance
+                target = candidate
+
+        if target is None:
+            return "no matching target in the truth picture"
+
+        target.apply_effect(effect)
+
+        logger.info(
+            "countermeasure %s on track %s: target %s %s",
+            record.countermeasure.value,
+            track.track_id,
+            target.name,
+            effect,
+        )
+
+        return f"target {target.name} {effect}"
+
     async def _reconcile_engagements(self, now_utc: float) -> None:
         """Promote records to match what the interceptor controller did."""
 
@@ -749,12 +928,16 @@ class SimulationRunner:
             if track.engagement_state == EngagementState.SUCCESS:
                 countermeasure = record.countermeasure
 
+                effect = self._apply_countermeasure_effect(
+                    record, track
+                )
+
                 engagements.complete(
                     record.engagement_id,
                     success=True,
                     summary=(
-                        "simulated neutralization "
-                        f"({countermeasure.value})"
+                        "simulated "
+                        f"{countermeasure.value}: {effect}"
                     ),
                 )
 
@@ -802,6 +985,14 @@ class SimulationRunner:
         for drone_id, drone in self.components.drones.items():
             spec = self.components.drone_configs[drone_id]
 
+            native = self._native_drone(drone)
+
+            # SimulationRunner owns native physics. Stop the standalone
+            # wall-clock loop before connect so no step is taken outside
+            # the deterministic per-cycle schedule.
+            if native is not None:
+                await native.suspend_simulation()
+
             await drone.connect()
 
             # starting a session is the act that grants Aegis control
@@ -822,13 +1013,23 @@ class SimulationRunner:
             )
 
         try:
+            for pipeline in self.components.onboard_cameras.values():
+                pipeline.start()
+
             await self.runtime.run_for(duration)
 
         finally:
             await self.runtime.stop()
+
+            for pipeline in self.components.onboard_cameras.values():
+                await pipeline.stop()
+
             self.components.authority.drop_all("session end")
             for drone in self.components.drones.values():
                 await drone.disconnect()
+                native = self._native_drone(drone)
+                if native is not None:
+                    await native.resume_simulation()
 
         return self.build_report(duration)
 
@@ -846,6 +1047,14 @@ class SimulationRunner:
         for track in tracks:
             key = track.iff_status.value
             iff_counts[key] = iff_counts.get(key, 0) + 1
+
+        effects: dict[str, int] = {}
+
+        for target in self.scenario.targets:
+            if target.effect is not None:
+                effects[target.effect] = (
+                    effects.get(target.effect, 0) + 1
+                )
 
         max_score = 0.0
         max_level = ThreatLevel.NONE
@@ -876,6 +1085,7 @@ class SimulationRunner:
             engagement_states=(
                 self.components.engagements.count_by_state()
             ),
+            effects=effects,
             healthy=self.runtime.health.is_healthy,
             unhealthy_components=[
                 component.component_id

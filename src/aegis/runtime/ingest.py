@@ -255,7 +255,9 @@ class RadarIngest:
             derivation=derivation,
         )
 
-        batch = admit_batch((request,), self.ledger)
+        batch = admit_batch(
+            (request,), self.ledger, _trusted_ledger=True
+        )
         self.ledger = batch.ledger
 
         if batch.diagnostics:

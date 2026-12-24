@@ -34,11 +34,13 @@ def _close_intruder(name: str = "live") -> Scenario:
     )
 
 
-def _refusal(call) -> str:
+async def _refusal(call) -> str:
     """Run a command expected to be refused; return its reason."""
 
     try:
-        call()
+        result = call()
+        if asyncio.iscoroutine(result):
+            await result
     except OperatorCommandRejected as error:
         return error.reason
 
@@ -107,14 +109,14 @@ async def test_investigate_lock_then_engage(tmp_path):
         track_id = track["track_id"]
 
         # 1. human sends a sentinel to look
-        result = service.investigate(
+        result = await service.investigate(
             track_id, operator="alice"
         )
         assert result["command"] == "investigate"
         assert result["drone_id"] == "sentinel_01"
 
         # 2. human declares it hostile
-        locked = service.lock(track_id, operator="alice")
+        locked = await service.lock(track_id, operator="alice")
         assert locked["iff"] == "hostile"
 
         snapshot = await service.snapshot()
@@ -125,7 +127,7 @@ async def test_investigate_lock_then_engage(tmp_path):
         assert entry["iff"] == "hostile"
 
         # 3. human sends the interceptor
-        engaged = service.engage(track_id, operator="alice")
+        engaged = await service.engage(track_id, operator="alice")
         assert engaged["drone_id"] == "interceptor_01"
         assert engaged["engagement_id"]
 
@@ -160,10 +162,10 @@ async def test_clear_releases_the_engagement(tmp_path):
         track = await _wait_for_track(service)
         track_id = track["track_id"]
 
-        service.lock(track_id, operator="alice")
-        service.engage(track_id, operator="alice")
+        await service.lock(track_id, operator="alice")
+        await service.engage(track_id, operator="alice")
 
-        cleared = service.clear(track_id, operator="alice")
+        cleared = await service.clear(track_id, operator="alice")
 
         assert cleared["command"] == "clear"
 
@@ -182,7 +184,9 @@ async def test_an_anonymous_operator_cannot_command(tmp_path):
     try:
         track = await _wait_for_track(service)
 
-        reason = _refusal(lambda: service.lock(track["track_id"], operator=""))
+        reason = await _refusal(
+            lambda: service.lock(track["track_id"], operator="")
+        )
 
         assert reason == "ANONYMOUS_OPERATOR"
 
@@ -195,7 +199,7 @@ async def test_an_unknown_track_is_refused(tmp_path):
     await _start(service)
 
     try:
-        reason = _refusal(
+        reason = await _refusal(
             lambda: service.lock("T-does-not-exist", operator="alice")
         )
 
@@ -212,7 +216,7 @@ async def test_engaging_without_a_lock_is_refused(tmp_path):
     try:
         track = await _wait_for_track(service)
 
-        reason = _refusal(
+        reason = await _refusal(
             lambda: service.engage(track["track_id"], operator="alice")
         )
 

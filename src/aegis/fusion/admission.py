@@ -68,6 +68,14 @@ class AdmissionLedger:
     def empty(cls):
         return cls()
 
+    @classmethod
+    def _from_validated(cls, entries):
+        """Internal fast path for a ledger just validated by admission."""
+
+        instance = cls.__new__(cls)
+        object.__setattr__(instance, "entries", tuple(entries))
+        return instance
+
 
 @dataclass(frozen=True, slots=True)
 class CorrelationClaim:
@@ -256,7 +264,12 @@ def _interval(request):
     return time.seconds, time.seconds
 
 
-def admit_batch(requests: tuple[AdmissionRequest, ...], ledger: AdmissionLedger) -> BatchAdmissionResult:
+def admit_batch(
+    requests: tuple[AdmissionRequest, ...],
+    ledger: AdmissionLedger,
+    *,
+    _trusted_ledger: bool = False,
+) -> BatchAdmissionResult:
     """Sequential pure admission with caller-owned replay-stable duplicate protection.
 
     Only admitted records reserve keys. Batch budget overflow rolls back all
@@ -265,7 +278,8 @@ def admit_batch(requests: tuple[AdmissionRequest, ...], ledger: AdmissionLedger)
     """
     try:
         _require(type(ledger) is AdmissionLedger, 'LEDGER', 'ledger', 'Require an immutable AdmissionLedger')
-        AdmissionLedger(ledger.entries)  # Recheck public ledger structure, without trusting external fingerprints as authentication.
+        if not _trusted_ledger:
+            AdmissionLedger(ledger.entries)  # Recheck public ledger structure, without trusting external fingerprints as authentication.
         _require(type(requests) is tuple and len(requests) <= MAX_REQUESTS, 'BOUND', 'requests', 'Require at most 1024 immutable requests')
     except _Fault as error:
         return BatchAdmissionResult((), ledger if type(ledger) is AdmissionLedger else AdmissionLedger.empty(), (error.diagnostic,))
@@ -354,4 +368,8 @@ def admit_batch(requests: tuple[AdmissionRequest, ...], ledger: AdmissionLedger)
             results.append(AdmissionResult('rejected', key, obs, uncertainty, None, (error.diagnostic,)))
         except _BatchBound:
             return BatchAdmissionResult((), ledger, (Diagnostic('BOUND', 'requests', 'Batch canonical-node, depth or 1 MiB text budget exceeded; no admissions retained'),))
-    return BatchAdmissionResult(tuple(results), AdmissionLedger(tuple(entries)))
+    if _trusted_ledger:
+        result_ledger = AdmissionLedger._from_validated(entries)
+    else:
+        result_ledger = AdmissionLedger(tuple(entries))
+    return BatchAdmissionResult(tuple(results), result_ledger)

@@ -1,0 +1,4 @@
+# Normalise line endings in the repository, not in each contributor's
+# git config. Without this, a Windows working copy can appear modified
+# against an LF index and block a branch switch mid-merge.
+* text=auto eol=lf

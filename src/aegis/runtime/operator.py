@@ -97,7 +97,7 @@ class OperatorIntentStore:
     # commands
     # ------------------------------------------------------------------
 
-    def command(
+    async def command(
         self,
         command: OperatorCommand,
         tracks: dict[str, UnifiedTrack],
@@ -117,7 +117,7 @@ class OperatorIntentStore:
         )
 
         if command.kind is CommandKind.INVESTIGATE:
-            return self._investigate(command, track, intent)
+            return await self._investigate(command, track, intent)
 
         if command.kind is CommandKind.LOCK:
             return self._lock(command, track, intent, operator)
@@ -126,7 +126,7 @@ class OperatorIntentStore:
             return self._unlock(command, track, intent, operator)
 
         if command.kind is CommandKind.ENGAGE:
-            return self._engage(command, track, intent, operator)
+            return await self._engage(command, track, intent, operator)
 
         return self._clear(command, track, operator)
 
@@ -134,8 +134,10 @@ class OperatorIntentStore:
     # verbs
     # ------------------------------------------------------------------
 
-    def _investigate(self, command, track, intent) -> OperatorOutcome:
-        drone_id = command.drone_id or self._nearest(track, SENTINEL)
+    async def _investigate(self, command, track, intent) -> OperatorOutcome:
+        drone_id = command.drone_id or await self._nearest(
+            track, SENTINEL
+        )
 
         if drone_id is None:
             return self._refuse("NO_ASSET")
@@ -188,7 +190,7 @@ class OperatorIntentStore:
 
         return OperatorOutcome(True)
 
-    def _engage(self, command, track, intent, operator):
+    async def _engage(self, command, track, intent, operator):
         if self._degradation is not None and not (
             self._degradation.permits_new_engagement()
         ):
@@ -243,7 +245,7 @@ class OperatorIntentStore:
                 detail={"state": track.engagement_state.value},
             )
 
-        drone_id = command.drone_id or self._nearest(
+        drone_id = command.drone_id or await self._nearest(
             track, INTERCEPTOR
         )
 
@@ -415,7 +417,7 @@ class OperatorIntentStore:
     # helpers
     # ------------------------------------------------------------------
 
-    def _nearest(self, track, role: str) -> str | None:
+    async def _nearest(self, track, role: str) -> str | None:
         required = (
             DroneRole.SENTINEL
             if role == SENTINEL
@@ -434,10 +436,15 @@ class OperatorIntentStore:
             ):
                 continue
 
-            # best effort: simulated drones expose their position
-            x = getattr(drone, "_x", 0.0)
-            y = getattr(drone, "_y", 0.0)
-            distance = (track.x - x) ** 2 + (track.y - y) ** 2
+            try:
+                telemetry = await drone.get_telemetry()
+            except Exception:  # noqa: BLE001 - an unreadable vehicle is unavailable
+                continue
+
+            distance = (
+                (track.x - telemetry.x) ** 2
+                + (track.y - telemetry.y) ** 2
+            )
 
             if best is None or distance < best[0]:
                 best = (distance, drone_id)

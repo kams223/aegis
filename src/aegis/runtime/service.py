@@ -609,36 +609,36 @@ class AegisService:
     # operator intent
     # ------------------------------------------------------------------
 
-    def investigate(
+    async def investigate(
         self, track_id: str, drone_id: str | None = None, operator: str = ""
     ) -> dict[str, Any]:
         """Send a sentinel to look at a track."""
 
-        return self._operator(
+        return await self._operator(
             "investigate", track_id, drone_id=drone_id, operator=operator
         )
 
-    def lock(self, track_id: str, operator: str = "") -> dict[str, Any]:
+    async def lock(self, track_id: str, operator: str = "") -> dict[str, Any]:
         """Declare a track hostile as an operator decision."""
 
-        return self._operator("lock", track_id, operator=operator)
+        return await self._operator("lock", track_id, operator=operator)
 
-    def unlock(self, track_id: str, operator: str = "") -> dict[str, Any]:
-        return self._operator("unlock", track_id, operator=operator)
+    async def unlock(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        return await self._operator("unlock", track_id, operator=operator)
 
-    def engage(
+    async def engage(
         self, track_id: str, drone_id: str | None = None, operator: str = ""
     ) -> dict[str, Any]:
         """Send an interceptor after a locked track."""
 
-        return self._operator(
+        return await self._operator(
             "engage", track_id, drone_id=drone_id, operator=operator
         )
 
-    def clear(self, track_id: str, operator: str = "") -> dict[str, Any]:
-        return self._operator("clear", track_id, operator=operator)
+    async def clear(self, track_id: str, operator: str = "") -> dict[str, Any]:
+        return await self._operator("clear", track_id, operator=operator)
 
-    def _operator(
+    async def _operator(
         self,
         kind: str,
         track_id: str,
@@ -650,7 +650,7 @@ class AegisService:
 
         runner = self._require_runner()
 
-        outcome = runner.operator_intents.command(
+        outcome = await runner.operator_intents.command(
             OperatorCommand(
                 kind=CommandKind(kind),
                 track_id=track_id,

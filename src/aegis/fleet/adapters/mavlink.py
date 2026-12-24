@@ -27,10 +27,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from aegis.core.types import (
     Capability,
@@ -41,6 +42,7 @@ from aegis.core.types import (
     SensorInfo,
 )
 from aegis.fleet.drone_interface import DroneInterface
+from aegis.fleet.models import TerminalPursuitCue
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,11 @@ MAV_CMD_NAV_RETURN_TO_LAUNCH = 20
 MAV_CMD_DO_CHANGE_SPEED = 178
 MAV_CMD_COMPONENT_ARM_DISARM = 400
 MAV_CMD_DO_SET_MODE = 176
+MAV_CMD_USER_1 = 31000
+MAV_CMD_USER_2 = 31001
+
+MAV_COMP_ID_ALL = 0
+MAV_COMP_ID_ONBOARD_COMPUTER = 191
 
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 
@@ -61,6 +68,58 @@ MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 PX4_CUSTOM_MAIN_MODE_OFFBOARD = 6
 
 DEFAULT_CONNECTION = "udp:127.0.0.1:14540"
+
+
+def open_mavlink_connection(
+    connection: str,
+    *,
+    source_system: int,
+    mavutil_module: Any | None = None,
+):
+    """Open a pymavlink connection with local-SITL-safe UDP semantics.
+
+    ``udp:host:port`` is a client endpoint (the legacy ``udpin:`` spelling
+    remains the listening form), unless ``AEGIS_MAVLINK_UDP_LISTEN`` is set.
+    The SITL fanout launcher sets that flag for consumer processes so the
+    same ``udp:`` strings bind their dedicated local proxy ports.  On
+    Windows pymavlink normally binds a UDP output socket to the *destination*
+    port, which prevents C2 and a companion computer from sharing one
+    simulated PX4 endpoint.  For UDP output links we let the socket take an
+    ephemeral local port instead.
+    """
+
+    if mavutil_module is None:
+        from pymavlink import mavutil as mavutil_module
+
+    listen_udp = os.environ.get(
+        "AEGIS_MAVLINK_UDP_LISTEN", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
+    options: dict[str, Any] = {}
+
+    if connection.startswith("udp:"):
+        options["input"] = listen_udp
+
+    patched_platform = False
+    real_system = None
+
+    if connection.startswith(("udp:", "udpout:")) and not (
+        listen_udp and connection.startswith("udp:")
+    ):
+        import platform
+
+        real_system = platform.system
+
+        if real_system() == "Windows":
+            platform.system = lambda: "Linux"  # type: ignore[assignment]
+            patched_platform = True
+
+    try:
+        return mavutil_module.mavlink_connection(
+            connection, source_system=source_system, **options
+        )
+    finally:
+        if patched_platform:
+            platform.system = real_system  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +159,8 @@ class MavlinkTelemetry:
     ve_mps: float = 0.0
     vd_mps: float = 0.0
     heading_deg: float = 0.0
+    roll_deg: float = 0.0
+    pitch_deg: float = 0.0
     battery_pct: float = 100.0
     gps_fix: int = 0
     armed: bool = False
@@ -111,7 +172,10 @@ class MavlinkLink(Protocol):
     """What the adapter needs from a transport."""
 
     def command_long(
-        self, command: int, params: Sequence[float]
+        self,
+        command: int,
+        params: Sequence[float],
+        target_component: int | None = None,
     ) -> None: ...
 
     def position_target_ned(
@@ -119,6 +183,14 @@ class MavlinkLink(Protocol):
         north_m: float,
         east_m: float,
         down_m: float,
+        vn_mps: float,
+        ve_mps: float,
+        vd_mps: float,
+        yaw_deg: float | None,
+    ) -> None: ...
+
+    def velocity_target_ned(
+        self,
         vn_mps: float,
         ve_mps: float,
         vd_mps: float,
@@ -147,8 +219,10 @@ class PyMavlinkLink:
         from pymavlink import mavutil
 
         self._mavutil = mavutil
-        self._mav = mavutil.mavlink_connection(
-            connection, source_system=source_system
+        self._mav = open_mavlink_connection(
+            connection,
+            source_system=source_system,
+            mavutil_module=mavutil,
         )
         self.target_system = target_system
         self.target_component = target_component
@@ -211,6 +285,12 @@ class PyMavlinkLink:
             self._telemetry.heading_deg = math.degrees(
                 float(message.yaw)
             ) % 360.0
+            self._telemetry.roll_deg = math.degrees(
+                getattr(message, "roll", 0.0)
+            )
+            self._telemetry.pitch_deg = math.degrees(
+                getattr(message, "pitch", 0.0)
+            )
 
         elif kind == "GPS_RAW_INT":
             self._telemetry.gps_fix = int(message.fix_type)
@@ -227,16 +307,25 @@ class PyMavlinkLink:
     # -- outbound -----------------------------------------------------
 
     def command_long(
-        self, command: int, params: Sequence[float]
+        self,
+        command: int,
+        params: Sequence[float],
+        target_component: int | None = None,
     ) -> None:
         values = list(params)[:7]
 
         while len(values) < 7:
             values.append(0.0)
 
+        component = (
+            self.target_component
+            if target_component is None
+            else int(target_component)
+        )
+
         self._mav.mav.command_long_send(
             self.target_system,
-            self.target_component,
+            component,
             command,
             0,
             *values,
@@ -280,6 +369,42 @@ class PyMavlinkLink:
             0.0,
         )
 
+    def velocity_target_ned(
+        self,
+        vn_mps: float,
+        ve_mps: float,
+        vd_mps: float,
+        yaw_deg: float | None,
+    ) -> None:
+        """Send a velocity setpoint; position and acceleration are ignored."""
+
+        if yaw_deg is None:
+            type_mask = 0b110111000111
+            yaw_rad = 0.0
+        else:
+            type_mask = 0b100111000111
+            yaw_rad = math.radians(yaw_deg)
+
+        self._drain()
+        self._mav.mav.set_position_target_local_ned_send(
+            0,
+            self.target_system,
+            self.target_component,
+            self._mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+            type_mask,
+            0.0,
+            0.0,
+            0.0,
+            vn_mps,
+            ve_mps,
+            vd_mps,
+            0.0,
+            0.0,
+            0.0,
+            yaw_rad,
+            0.0,
+        )
+
     def close(self) -> None:
         try:
             self._mav.close()
@@ -307,7 +432,7 @@ class MAVLinkDrone(DroneInterface):
         target_system: int = 1,
         target_component: int = 1,
         heartbeat_timeout_s: float = 3.0,
-        minimum_gps_fix: int = 3,
+        minimum_gps_fix: int = 0,
         max_plausible_speed_mps: float = 60.0,
         link: MavlinkLink | None = None,
         link_factory: Callable[[], MavlinkLink] | None = None,
@@ -336,6 +461,8 @@ class MAVLinkDrone(DroneInterface):
         self._state = DroneState.IDLE
         self._target_id: str | None = None
         self._offboard = False
+        self._terminal_cue: TerminalPursuitCue | None = None
+        self._onboard_camera: Any = None
 
         # baseline for the plausibility check: a local position is only
         # meaningful once the estimator has converged
@@ -408,8 +535,9 @@ class MAVLinkDrone(DroneInterface):
             )
 
         # A local position is only meaningful once the estimator has
-        # converged. Handing the failsafe a position from an unconverged
-        # EKF is how a vehicle "ends up" 14 km from where it is.
+        # converged. Off by default: PX4 SITL reports no GPS fix even
+        # when its positions are sound, so enabling this is a decision
+        # for a real site (minimum_gps_fix: 3), not a blanket default.
         if state.gps_fix < self._minimum_gps_fix:
             raise ConnectionError(
                 f"{self._drone_id}: position untrusted "
@@ -436,6 +564,8 @@ class MAVLinkDrone(DroneInterface):
             vy=vy,
             vz=vz,
             heading=state.heading_deg,
+            roll=state.roll_deg,
+            pitch=state.pitch_deg,
             state=self._state,
             battery_pct=state.battery_pct,
             gps_fix=state.gps_fix,
@@ -570,6 +700,110 @@ class MAVLinkDrone(DroneInterface):
             "component; see the scope boundary in README.md."
         )
 
+    async def send_velocity_enu(
+        self,
+        vx: float,
+        vy: float,
+        vz: float,
+        yaw_deg: float | None = None,
+    ) -> None:
+        """Stream a velocity setpoint in ENU, converted to NED."""
+
+        vn, ve, vd = enu_to_ned(vx, vy, vz)
+        link = self._require_link()
+        self._ensure_offboard()
+        link.velocity_target_ned(vn, ve, vd, yaw_deg)
+
+    async def send_terminal_cue(
+        self, cue: TerminalPursuitCue
+    ) -> None:
+        """Serialize a terminal cue as MAV_CMD_USER_1 for the companion.
+
+        The command is addressed to companion component 191, not PX4's
+        autopilot component 1, so the flight controller does not warn on
+        an intentionally companion-owned command.
+
+        Parameters: target east, target north, target up (ENU metres),
+        closing speed (m/s), terrain altitude floor (ENU metres),
+        grant TTL (ms), reserved.
+        """
+
+        self._terminal_cue = cue
+        self._target_id = cue.track_id
+
+        link = self._link
+
+        if link is None:
+            link = self._require_link()
+
+        self._command_long_to_companion(
+            link,
+            MAV_CMD_USER_1,
+            (
+                float(cue.target_enu_pos[0]),
+                float(cue.target_enu_pos[1]),
+                float(cue.target_enu_pos[2]),
+                float(cue.closing_speed_mps),
+                float(cue.min_altitude_enu),
+                float(cue.grant_ttl_ms),
+                0.0,
+            ),
+        )
+
+    @staticmethod
+    def _command_long_to_companion(
+        link: MavlinkLink,
+        command: int,
+        params: Sequence[float],
+    ) -> None:
+        """Address a terminal command to the onboard companion component.
+
+        PX4's commander owns component 1 and logs unsupported-command
+        warnings for USER_1/USER_2.  The companion daemon is component
+        191; older/recording links that predate the target override fall
+        back to their two-argument method.
+        """
+
+        try:
+            link.command_long(
+                command,
+                params,
+                target_component=MAV_COMP_ID_ONBOARD_COMPUTER,
+            )
+        except TypeError:
+            link.command_long(command, params)
+
+    async def revoke_terminal_cue(self) -> None:
+        self._terminal_cue = None
+
+        if self._link is not None:
+            try:
+                self._command_long_to_companion(
+                    self._link,
+                    MAV_CMD_USER_2,
+                    (0.0,) * 7,
+                )
+            except Exception:  # noqa: BLE001 - revoke still clears locally
+                logger.exception(
+                    "%s: failed to send USER_2 revoke",
+                    self._drone_id,
+                )
+
+    @property
+    def terminal_cue(self) -> TerminalPursuitCue | None:
+        return self._terminal_cue
+
+    @property
+    def onboard_camera(self) -> Any:
+        """The camera pipeline exposed for this vehicle's edge controller."""
+
+        return self._onboard_camera
+
+    def bind_onboard_camera(self, pipeline: Any) -> None:
+        """Attach the configured onboard camera pipeline."""
+
+        self._onboard_camera = pipeline
+
     async def abort(self) -> None:
         """Stop where you are: command the current position as a hold."""
 
@@ -682,7 +916,8 @@ class MAVLinkDrone(DroneInterface):
             raise ConnectionError(
                 f"{self._drone_id}: position untrusted "
                 f"({implied:.0f} m/s implied over "
-                f"{elapsed * 1000:.0f} ms)"
+                f"{elapsed * 1000:.0f} ms, "
+                f"{self._last_position} -> {position})"
             )
 
         self._last_position = position

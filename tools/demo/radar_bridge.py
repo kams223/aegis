@@ -38,6 +38,9 @@ from aegis.core.coordinates import (  # noqa: E402
     GeoPosition,
     geo_to_enu,
 )
+from aegis.fleet.adapters.mavlink import (  # noqa: E402
+    open_mavlink_connection,
+)
 
 DEFAULT_RATE_HZ = 10.0
 DEFAULT_SOURCE_SYSTEM = 254
@@ -160,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     for endpoint in arguments.hostiles:
         try:
             connections.append(
-                mavutil.mavlink_connection(
+                open_mavlink_connection(
                     endpoint,
                     source_system=DEFAULT_SOURCE_SYSTEM,
                 )

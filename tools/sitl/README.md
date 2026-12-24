@@ -1,113 +1,205 @@
 # SITL rig
 
-Run Aegis against **PX4 software-in-the-loop** with Gazebo, so the MAVLink
-adapter is exercised against a real autopilot implementation without any
-hardware.
+Aegis has two SITL paths:
 
-> **Status: unexecuted by the author.** These files were written against
-> the PX4 SITL conventions and the MAVLink spec, but PX4, Gazebo, and
-> pymavlink are not installed where they were written, so nothing here has
-> ever run. Treat the first attempt as a debugging session, not a
-> verification.
+1. **Full WSL2 PX4 + Gazebo** — three PX4 vehicles, the 50 Hz companion
+   daemon, sensor bridges, hostile flight, and the C2 runtime.
+2. **Zero-Gazebo local emulation** — the same MAVLink/UDP process
+   topology with lightweight simulated PX4 endpoints. This is the path
+   exercised by CI and the end-to-end tests.
 
-## What you get
+The zero-Gazebo path is automated; the full PX4/Gazebo path requires a
+local PX4 build and is not run by CI.
 
-| File | Purpose |
-|---|---|
-| `run_sitl.sh` | Starts N PX4 instances against an existing `PX4-Autopilot` checkout |
-| `smoke.py` | Connect, prove the guard refuses while SAFE, grant, arm, take off, fly a square, RTL |
-| `../../configs/sitl.json` | Aegis pointing at the two SITL vehicles |
-| `../../tests/sitl/` | Gated integration tests |
+## Quickstart: WSL2 + Gazebo
 
-There is deliberately **no container recipe**. The PX4 simulation images
-change tag and entrypoint between releases, and shipping an unverified
-compose file would look like a working path when it is not. If you want
-one, build it against the PX4 version you actually run.
+Prerequisites:
 
-## Vehicle map
+- WSL2 with a built PX4 checkout, for example
+  `(cd "$PX4_DIR" && make px4_sitl gz_x500)`.
+- Gazebo (`gz`) on `PATH`.
+- `pip install -r requirements-dev.txt` (includes `pymavlink`).
 
-| Vehicle | MAVLink endpoint | PX4 instance | System id |
-|---|---|---|---|
-| `interceptor_01` | `udp:127.0.0.1:14540` | 0 | 1 |
-| `sentinel_01` | `udp:127.0.0.1:14541` | 1 | 2 |
-
-Aegis connects as a MAVLink client on those ports with `source_system`
-255 and the matching `target_system`.
-
-## Prerequisites
-
-- A built PX4 checkout: `(cd "$PX4_DIR" && make px4_sitl gz_x500)`.
-- Gazebo compatible with that PX4 version.
-- `pip install -r requirements.txt` — this includes `pymavlink`.
-- Ports 14540, 14541, and 14550–14551 free.
-
-## Run it
+From the repository root:
 
 ```bash
 export PX4_DIR="$HOME/PX4-Autopilot"
-tools/sitl/run_sitl.sh          # Gazebo + two vehicles, Ctrl+C to stop
+
+# Headless: physics only, recommended when WSLg/OpenGL stalls.
+python tools/sitl/launch_multi_sitl.py \
+    --px4-dir "$PX4_DIR" --headless
+
+# GUI: source the WSLg environment, then launch without --headless.
+source tools/sitl/wsl2_gazebo_env.sh
+python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR"
 ```
 
-In another shell:
+`wsl2_gazebo_env.sh` contains the WSL2 graphics defaults:
+`GALLIUM_DRIVER=d3d12`, a default `MESA_D3D12_DEFAULT_ADAPTER_NAME`,
+`GZ_SIM_RESOURCE_PATH`, and `GZ_IP=127.0.0.1`. Override the adapter name
+if WSLg exposes a different D3D12 device. `--headless` sets `HEADLESS=1`
+and unsets `DISPLAY`.
+
+The launcher starts, in order:
+
+- `sentinel_1` first, without `PX4_GZ_STANDALONE`, so it owns the single
+  Gazebo server;
+- `interceptor_1` and `hostile_1` with `PX4_GZ_STANDALONE=1`, each after
+  `--gz-boot-delay` seconds, so they join the running Gazebo world;
+- a passive MAVLink heartbeat check on ports `14540`/`14541`/`14542`,
+  bounded by `--heartbeat-timeout` (default `45` seconds); once all three
+  are ready it sends `COM_OF_LOSS_T=5.0` and `COM_LOW_BAT_ACT=0` to each
+  PX4 instance before closing the readiness listeners;
+- a bidirectional in-process MAVLink fanout proxy on `14540`/`14541`/
+  `14542`, with one dedicated local port per consumer;
+- `camera_bridge.py` and `radar_bridge.py` for the ground sensors;
+- `fly_hostiles.py`, which flies `hostile_1` inbound;
+- `python -m aegis.edge` as the interceptor companion daemon;
+- `python -m aegis.runtime` with a generated copy of
+  `configs/sitl-full.json` whose fleet links use the dedicated ports,
+  running for `--duration` seconds (default `120`) before exiting with
+  its summary report.
+
+Useful flags:
 
 ```bash
+python tools/sitl/launch_multi_sitl.py --dry-run --headless
+python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" \
+    --gz-boot-delay 8 --heartbeat-timeout 60
+python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" --duration 180
+python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" --camera-only
+```
+
+`--dry-run` prints the full command plan, Gazebo joiner environment, and
+port mapping without starting anything. `--gz-boot-delay` (default `5`
+seconds) spaces the standalone Gazebo joiners. `--heartbeat-timeout`
+(default `45` seconds) aborts startup before bridges or the runtime are
+launched if any PX4 endpoint never emits a MAVLink `HEARTBEAT`.
+`--duration` (default `120` seconds) is passed to `aegis.runtime` so the
+run exits cleanly with its summary after the requested simulated time.
+`--camera-only` omits the radar bridge. The default edge camera source for
+this SITL launch is `simulated` (a truth-based optical projection); set
+`--edge-camera` to a real camera URL or `none` for passive cue-only mode.
+
+The SITL operating volume is a `[-1000, 1000] m` polygon with
+`min_altitude_m: -5.0` and `max_altitude_m: 150.0`. The small negative
+ground tolerance keeps pad telemetry (`z = 0`, possibly a few centimetres
+below due to EKF noise) inside the volume during arming and takeoff, while
+still containing the `sentinel_1` and `interceptor_1` spawn points.
+
+`configs/sitl-full.json` keeps the `600,600,320,240` calibration for both
+vehicles in its `onboard_cameras` metadata with `source: "none"`. The C2
+does not open a camera from those entries; the launcher passes the
+interceptor calibration to `aegis.edge`, and the sentinel uses the C2
+simulated gimbal bearing during the SITL run.
+
+## Port map
+
+The proxy binds the PX4-facing ports and gives each consumer a private
+local port. Every PX4 packet is rebroadcast to all local consumers for
+that vehicle; commands from those consumers are forwarded back to PX4's
+source address. This prevents multiple bridges/daemons from stealing or
+contending for the same `udp:127.0.0.1:1454X` socket. Consumer processes
+run with `AEGIS_MAVLINK_UDP_LISTEN=1`, which makes their same `udp:`
+connection strings bind their private local ports. C2 addresses terminal
+`MAV_CMD_USER_1`/`USER_2` grants to companion component `191`
+(`MAV_COMP_ID_ONBOARD_COMPUTER`); the edge link accepts component `191`
+or broadcast component `0`.
+
+| Endpoint | Purpose |
+|---|---|
+| `14540` | `sentinel_1` PX4-facing (heartbeat barrier + proxy upstream) |
+| `14541` | `interceptor_1` PX4-facing (heartbeat barrier + proxy upstream) |
+| `14542` | `hostile_1` PX4-facing (heartbeat barrier + proxy upstream) |
+| `14640` | fanout -> `aegis.runtime` sentinel link |
+| `14641` | fanout -> `aegis.runtime` interceptor link |
+| `14642` | fanout -> `aegis.edge` interceptor link |
+| `14643` | fanout -> `fly_hostiles.py` hostile link |
+| `14644` | fanout -> `radar_bridge.py` hostile link |
+| `14645` | fanout -> `camera_bridge.py` hostile link |
+| `14600` | UDP radar feed into `radar_01` |
+| `14700` / `14701` | Stereo camera feeds into `stereo_01` |
+| `8000` | Operator console API |
+
+The Aegis C2 configuration uses `udp:` client endpoints. The companion
+daemon is a second MAVLink client on the interceptor port; on Windows the
+pymavlink UDP setup disables its duplicate-destination-port bind so both
+clients can attach to one local endpoint.
+
+## Zero-Gazebo fast path
+
+Requires no PX4 or Gazebo binaries:
+
+```bash
+python tools/sitl/e2e_verify.py --mode both
+```
+
+This starts simulated PX4 MAVLink endpoints over real localhost UDP,
+runs the real companion daemon, runs an `AegisService` session with
+`configs/sitl-full.json`, and verifies:
+
+1. radar detection, sentinel camera lock, and `HOSTILE` promotion;
+2. manual engagement approval and interceptor `MID_COURSE`;
+3. `MAV_CMD_USER_1`, `OFFBOARD`, and 50 Hz velocity setpoints until the
+   12 m envelope (`SUCCESS`);
+4. deadman expiry mid-terminal, `OFFBOARD -> AUTO.LOITER` (HOLD), and no
+   further velocity setpoints.
+
+The equivalent pytest entry point is:
+
+```bash
+pytest tests/test_multi_sitl_e2e.py
+```
+
+## Troubleshooting
+
+**Port conflicts** — check all SITL ports before launching:
+
+```bash
+ss -lunp | grep -E '1454[0-2]|14600|1470[01]|8000'
+```
+
+The launcher stops all children on `SIGINT`/`SIGTERM` and sweeps any
+surviving members of each child process group. If a previous run was
+killed hard, remove the stale processes explicitly:
+
+```bash
+pgrep -af 'px4|gz sim'
+pkill -TERM -f 'build/px4_sitl_default/bin/px4'
+pkill -TERM -f 'gz sim -s'
+```
+
+**Gazebo stalls or crashes on WSL2** — use `--headless` first. If GUI is
+required, run `source tools/sitl/wsl2_gazebo_env.sh` and confirm the
+D3D12 adapter name. A wrong `MESA_D3D12_DEFAULT_ADAPTER_NAME` will make
+Mesa fall back to software or fail to create a context.
+
+**Camera bridge frame rate** — the bridge defaults to 10 Hz and is
+independent of the 20 Hz ground camera model. Reduce other load or run
+headless if the bridge cannot keep up; check that the stereo camera sensor
+ports `14700/14701` and radar port `14600` are not held by another
+process. The bridge stands in for the detector using target truth, so its
+rate is bounded by its own loop, not by YOLO inference.
+
+**PX4/Gazebo not installed** — use `python tools/sitl/e2e_verify.py`;
+it verifies the MAVLink/UDP control stack without either binary.
+
+**Only one MAVLink client reaches PX4** — verify the connection string is
+`udp:` (this client dialect) rather than a legacy `udpin:` listener. The
+C2 and companion share the interceptor endpoint; using `udpin:` would
+make them compete to bind the same port.
+
+## Legacy single-vehicle smoke
+
+`run_sitl.sh` and `smoke.py` remain for a one-vehicle sanity check against
+`configs/sitl.json`:
+
+```bash
+PX4_DIR="$HOME/PX4-Autopilot" tools/sitl/run_sitl.sh
 python tools/sitl/smoke.py --config configs/sitl.json
 ```
 
-`smoke.py` prints each transition and exits non-zero if the sequence does
-not progress: `2` for a missing configuration, `1` for a link or flight
-failure. It is the first thing to run — if it fails, the problem is the
-link or the adapter, not the rest of Aegis.
-
-Gated tests:
-
-```bash
-AEGIS_SITL=1 python -m pytest tests/sitl -v
-```
-
-`tests/sitl` is only collected when `AEGIS_SITL=1`, so an ordinary test
-run never depends on a simulator being up. There is no CI job for it:
-GitHub-hosted runners have no PX4 or Gazebo, and a job that always fails
-is worse than no job. Run it locally or on a runner you control.
-
-## What the smoke sequence checks
-
-1. **Connect** — a heartbeat arrives within the adapter timeout.
-2. **Refuse** — a command while the vehicle is `SAFE` raises
-   `AuthorityDenied`. This is asserted, not assumed.
-3. **Grant and arm** — authority moves to `AEGIS`, then the vehicle arms.
-4. **Takeoff** — the script waits for altitude rather than trusting the
-   command.
-5. **Square** — four waypoints at 15 m, exercising ENU→NED both ways.
-   Setpoints are streamed at 5 Hz because PX4 leaves offboard mode if they
-   stop for more than about half a second.
-6. **RTL** — control returns to the autopilot.
-
-## Known unknowns
-
-These are what the first real run should confirm, in order. Each is a
-place where the spec is clear but implementations differ.
-
-1. **Offboard entry** — the adapter sends `MAV_CMD_DO_SET_MODE` with
-   PX4's custom main mode 6. ArduPilot uses different numbering, and PX4
-   may require the mode request to repeat until acknowledged.
-2. **Setpoint streaming** — PX4 drops out of offboard mode in ~0.5 s
-   without setpoints. The controllers stream every cycle, and `smoke.py`
-   streams at 5 Hz; anything slower will drift.
-3. **`MAV_CMD_NAV_TAKEOFF` param 7 as altitude** — correct per spec, but
-   PX4 may prefer climbing from the current altitude.
-4. **`type_mask`** for `SET_POSITION_TARGET_LOCAL_NED` — position, plus
-   yaw when given.
-5. **`LOCAL_POSITION_NED` availability** at connect time; it needs a local
-   origin, which PX4 establishes shortly after boot.
-6. **`DO_CHANGE_SPEED`** with param 1 = 1 (groundspeed).
-7. **Port and system-id numbering** per instance, which changed between
-   PX4 releases.
-
-## Safety
-
-SITL flies nothing, but the smoke script arms a vehicle and commands
-movement. Do not point it at a port where a real aircraft is connected.
-The authority guard makes that harder to do by accident — vehicles start
-`SAFE` and only an explicit grant releases them — but it cannot tell a
-simulator from hardware.
+`run_sitl.sh` starts two PX4 instances; `smoke.py` connects, proves the
+authority guard refuses while SAFE, grants control, arms, takes off, flies
+a square, and returns home. Set `AEGIS_SITL=1` to collect the gated
+`tests/sitl` integration tests when a live rig is available.

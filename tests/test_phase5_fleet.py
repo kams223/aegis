@@ -1,5 +1,6 @@
 """Phase 5 tests: fleet manager, task assigner, controllers, swarm."""
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def test_fleet_manager():
     print("  PASS test_fleet_manager")
 
 
-def test_task_assigner():
+async def test_task_assigner():
     fm = FleetManager()
     sentinel = AegisNativeDrone(
         "sentinel_01", "S-001", DroneRole.SENTINEL,
@@ -83,7 +84,7 @@ def test_task_assigner():
     )
     unknown.vx, unknown.vy, unknown.vz = 0, 0, 0
 
-    assignments = assigner.assign([unknown])
+    assignments = await assigner.assign([unknown])
     assert len(assignments) >= 1
     assert assignments[0][2] == TaskType.INVESTIGATE
     assert fm.has_task("sentinel_01")
@@ -95,7 +96,7 @@ def test_task_assigner():
     )
     hostile.vx, hostile.vy, hostile.vz = -5, 0, 0
 
-    assignments2 = assigner.assign([hostile])
+    assignments2 = await assigner.assign([hostile])
     assert len(assignments2) >= 1
     assert assignments2[0][2] == TaskType.ENGAGE
 
@@ -151,7 +152,7 @@ if __name__ == "__main__":
     print("Aegis Phase 5 Fleet Management Tests")
     print("=" * 40)
     test_fleet_manager()
-    test_task_assigner()
+    asyncio.run(test_task_assigner())
     test_swarm_coordinator()
     print("=" * 40)
     print("ALL PHASE 5 TESTS PASSED")

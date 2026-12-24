@@ -10,6 +10,7 @@ disabled rather than open — a missing secret fails closed.
 """
 
 import hmac
+import inspect
 import os
 from collections.abc import Callable
 from typing import Any
@@ -176,9 +177,9 @@ def create_console_router(
         "/engagements/{engagement_id}/approve",
         dependencies=authorized,
     )
-    def approve_engagement(engagement_id: str) -> dict[str, Any]:
+    async def approve_engagement(engagement_id: str) -> dict[str, Any]:
         service = service_factory()
-        return _command(
+        return await _command(
             lambda: service.approve(engagement_id)
         )
 
@@ -186,51 +187,62 @@ def create_console_router(
         "/engagements/{engagement_id}/deny",
         dependencies=authorized,
     )
-    def deny_engagement(engagement_id: str) -> dict[str, Any]:
+    async def deny_engagement(engagement_id: str) -> dict[str, Any]:
         service = service_factory()
-        return _command(
+        return await _command(
             lambda: service.deny(engagement_id)
         )
 
     @router.post(
         "/tracks/{track_id}/investigate", dependencies=authorized
     )
-    def investigate_track(
+    async def investigate_track(
         track_id: str,
         drone_id: str | None = None,
         operator: str = "",
     ) -> dict[str, Any]:
-        return _command(
+        service = service_factory()
+        return await _command(
             lambda: service.investigate(track_id, drone_id, operator)
         )
 
     @router.post("/tracks/{track_id}/lock", dependencies=authorized)
-    def lock_track(
+    async def lock_track(
         track_id: str, operator: str = ""
     ) -> dict[str, Any]:
-        return _command(lambda: service.lock(track_id, operator))
+        service = service_factory()
+        return await _command(
+            lambda: service.lock(track_id, operator)
+        )
 
     @router.post("/tracks/{track_id}/unlock", dependencies=authorized)
-    def unlock_track(
+    async def unlock_track(
         track_id: str, operator: str = ""
     ) -> dict[str, Any]:
-        return _command(lambda: service.unlock(track_id, operator))
+        service = service_factory()
+        return await _command(
+            lambda: service.unlock(track_id, operator)
+        )
 
     @router.post("/tracks/{track_id}/engage", dependencies=authorized)
-    def engage_track(
+    async def engage_track(
         track_id: str,
         drone_id: str | None = None,
         operator: str = "",
     ) -> dict[str, Any]:
-        return _command(
+        service = service_factory()
+        return await _command(
             lambda: service.engage(track_id, drone_id, operator)
         )
 
     @router.post("/tracks/{track_id}/clear", dependencies=authorized)
-    def clear_track(
+    async def clear_track(
         track_id: str, operator: str = ""
     ) -> dict[str, Any]:
-        return _command(lambda: service.clear(track_id, operator))
+        service = service_factory()
+        return await _command(
+            lambda: service.clear(track_id, operator)
+        )
 
     @router.post("/emergency-stop", dependencies=authorized)
     async def emergency_stop() -> dict[str, Any]:
@@ -252,11 +264,14 @@ def create_console_router(
     return router
 
 
-def _command(action) -> dict[str, Any]:
-    """Run a synchronous operator command and map its errors to HTTP."""
+async def _command(action) -> dict[str, Any]:
+    """Run an operator command (sync or async) and map its errors to HTTP."""
 
     try:
-        return action()
+        result = action()
+        if inspect.isawaitable(result):
+            result = await result
+        return result
 
     except UnknownEngagement as error:
         raise HTTPException(
