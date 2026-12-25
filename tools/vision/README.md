@@ -17,6 +17,9 @@ From the repository root:
 python -m pip install -r requirements.txt
 python -m pip install -e .
 python -m pip install onnx onnxslim
+# Requirements include scipy and OpenCV for MP4/MAT preparation.
+# Only for legacy MATLAB MCOS groundTruth files:
+python -m pip install mcos-decoder
 # Optional, only if exporting NCNN:
 python -m pip install ncnn
 ```
@@ -77,10 +80,32 @@ Move the downloaded directory to `data/datasets/roboflow-uav/`. The
 Roboflow YOLO export's `data.yaml` and `labels/*.txt` files are accepted
 directly. A YOLOv8 YOLO export is also valid for YOLO11 training.
 
+### DroneDetectionThesis MP4 + MATLAB labels
+
+The Halmstad Drone-detection-dataset pairs each MP4 with a MATLAB
+`*_LABELS.mat` file:
+
+```bash
+git clone https://github.com/DroneDetectionThesis/Drone-detection-dataset.git \
+  data/datasets/drone-detection-thesis
+```
+
+The visible and infrared videos are typically under
+`Data/Video_V/` and `Data/Video_IR/`, with pairs such as
+`V_DRONE_001.mp4` + `V_DRONE_001_LABELS.mat` or
+`IR_DRONE_001.mp4` + `IR_DRONE_001_LABELS.mat`. The checked-in `.mat`
+files may use MATLAB Computer Vision Toolbox `groundTruth` MCOS objects.
+If `scipy.io.loadmat` cannot decode the object itself, the tool attempts
+an optional `mcos-decoder` fallback; `scipy` and `mcos-decoder` can be
+installed with the commands above. A MATLAB-exported numeric/cell/struct
+label file works without the fallback.
+
 ## Prepare, normalize, and audit
 
-YOLO and COCO sources can be supplied together. COCO JSON is detected
-automatically (objects with `images`, `annotations`, and `categories`).
+YOLO, COCO, and MP4 + MATLAB sources can be supplied together. COCO
+JSON is detected automatically (objects with `images`, `annotations`,
+and `categories`). MP4 videos are paired with same-stem
+`*_LABELS.mat` files and extracted at the requested stride.
 
 ```bash
 python tools/vision/prepare_dataset.py \
@@ -101,6 +126,30 @@ Behavior:
 - If a YOLO source has no `data.yaml`/`classes.txt`, use
   `--drone-class ID` to select the source class that means drone. Prefer
   supplying class names so bird and other non-drone classes are audited.
+- MP4 ingestion supports numeric `[N,4]` / `[frames,4]` pixel
+  `[x, y, w, h]` arrays, cell arrays, bounding-box structs, and
+  `groundTruth`-style structs with `LabelData`/`LabelNames`.
+- Video filenames beginning with `--positive-prefixes` (default
+  `V_DRONE,IR_DRONE`) contribute drone boxes. Matching is
+  case-insensitive and prefix-based. Other videos (for example `V_BIRD`,
+  `IR_BIRD`, `V_HELICOPTER`, `V_AIRPLANE`) are extracted as hard-negative
+  background frames with empty `.txt` labels.
+- `--video-stride N` extracts frames `0, N, 2N, ...` (default 10).
+  `--max-videos N` caps the selected videos **per source directory**.
+  The audit records `videos_total`, `videos_selected`, `videos_processed`,
+  `videos_skipped`, `video_frames_sampled`, positive/negative frame
+  counts, and missing/invalid label files.
+- Short example:
+  ```bash
+  python tools/vision/prepare_dataset.py \
+    data/datasets/drone-detection-thesis/Data \
+    --output data/datasets/prepared-thesis \
+    --video-stride 10 \
+    --max-videos 40
+  ```
+  With the defaults this keeps up to 40 MP4/MAT pairs per source
+  directory, extracts every tenth frame, and writes empty labels for the
+  bird/helicopter/airplane hard negatives.
 - Corrupt images are skipped, out-of-bounds boxes are rejected, and
   malformed rows are reported.
 - Small-object bins are `< 24x24 px`, `24-64 px`, and `> 64 px`, using
@@ -315,7 +364,9 @@ python -m pytest tests/test_vision_training_tools.py
 ```
 
 The test suite covers YOLO and COCO normalization, bird-only negatives,
-dataset health and size audits, synthetic smoke preparation, the
-training/export wrapper, versioned latency summaries, and regression
-gate arithmetic. The real Ultralytics smoke training test skips
-cleanly when `ultralytics` (or the ONNX exporter) is not installed.
+MAT/MP4 pair extraction, dataset health and size audits, synthetic smoke
+preparation, the training/export wrapper, versioned latency summaries,
+and regression gate arithmetic. The video/MAT test skips cleanly when
+`scipy` or `cv2` is absent; the real Ultralytics smoke training test
+skips cleanly when `ultralytics` (or the ONNX exporter) is not
+installed.
