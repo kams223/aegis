@@ -1,10 +1,12 @@
 """Prepare public UAV/drone datasets for single-class YOLO training.
 
-The tool accepts one or more source directories containing either YOLO
-``.txt`` labels or COCO detection JSON.  It keeps every drone box, maps
-all UAV/quadcopter/multirotor classes to class 0, and writes an empty
-label file for images that contain no drone (including bird-only images)
-so those examples remain hard negatives during training.
+The tool accepts one or more source directories containing YOLO
+``.txt`` labels, COCO detection JSON, or paired MP4 videos and MATLAB
+``*_LABELS.mat`` files.  It keeps every drone box, maps all
+UAV/quadcopter/multirotor classes (or positive video prefixes) to class
+0, and writes an empty label file for images that contain no drone
+(including bird-only images and non-dronelike videos) so those examples
+remain hard negatives during training.
 
 A deterministic audit and train/val/test split are written alongside the
 normalized dataset.  The ``--synthetic-smoke`` mode builds a tiny source
@@ -26,6 +28,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
+
+import numpy as np
 
 try:
     from PIL import Image
@@ -66,7 +70,69 @@ BIRD_TOKEN_ALIASES = frozenset({"bird", "birds", "avian"})
 DEFAULT_TRAIN_FRACTION = 0.7
 DEFAULT_VAL_FRACTION = 0.2
 DEFAULT_TEST_FRACTION = 0.1
+DEFAULT_VIDEO_STRIDE = 10
+DEFAULT_POSITIVE_VIDEO_PREFIXES = "V_DRONE,IR_DRONE"
 TOLERANCE = 1e-6
+
+_BOX_FIELD_NAMES = frozenset(
+    {
+        "bbox",
+        "bboxes",
+        "boundingbox",
+        "boundingboxes",
+        "box",
+        "boxes",
+        "roi",
+        "rois",
+        "rectangle",
+        "rect",
+        "rects",
+        "position",
+        "positions",
+    }
+)
+_FRAME_FIELD_NAMES = frozenset(
+    {
+        "frame",
+        "frames",
+        "frameindex",
+        "frameidx",
+        "framenumber",
+        "framenum",
+        "startframe",
+    }
+)
+_LABEL_DATA_FIELD_NAMES = frozenset(
+    {"labeldata", "labels", "annotations", "groundtruth"}
+)
+_LABEL_NAME_FIELD_NAMES = frozenset(
+    {
+        "labelnames",
+        "labelname",
+        "names",
+        "classnames",
+        "classname",
+        "classes",
+    }
+)
+_VIDEO_METADATA_KEYS = frozenset(
+    {
+        "header",
+        "version",
+        "globals",
+        "functionworkspace",
+        "labelnames",
+        "names",
+        "classnames",
+        "timestamps",
+        "time",
+        "datasource",
+        "numlabels",
+        "selectedlabels",
+        "labeldefinitions",
+        "filegtruth",
+    }
+)
 
 
 @dataclass
@@ -409,6 +475,18 @@ def _empty_audit(sources: Sequence[Path]) -> dict[str, Any]:
         "negative_images": 0,
         "bird_only_negatives": 0,
         "background_negatives": 0,
+        "videos_total": 0,
+        "videos_selected": 0,
+        "videos_processed": 0,
+        "videos_skipped": 0,
+        "video_frames_read": 0,
+        "video_frames_sampled": 0,
+        "video_positive_frames": 0,
+        "video_negative_frames": 0,
+        "corrupt_videos": [],
+        "missing_label_files": [],
+        "invalid_label_files": [],
+        "video_source_metadata": [],
         "small_object_distribution": {
             "lt_24": 0,
             "24_to_64": 0,
@@ -533,6 +611,749 @@ def _parse_coco_box(
             (y2 - y1) / height,
         ),
         None,
+    )
+
+
+class MatLabelError(ValueError):
+    """Raised when a MATLAB label file has no usable bounding boxes."""
+
+
+def _norm_field_name(name: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(name).casefold())
+
+
+def _field_value(record: Any, name: str) -> Any:
+    if isinstance(record, dict):
+        return record.get(name)
+    try:
+        return record[name]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return getattr(record, name, None)
+
+
+def _find_field(
+    fields: Sequence[str] | None,
+    candidates: frozenset[str],
+) -> str | None:
+    for field in fields or ():
+        if _norm_field_name(field) in candidates:
+            return field
+    return None
+
+
+def _decode_string(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, np.str_):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        if value.size == 0:
+            return ""
+        if value.dtype.kind in "US":
+            return "".join(
+                str(item) for item in value.reshape(-1)
+            )
+        if value.dtype.kind == "O":
+            return "".join(
+                _decode_string(item) for item in value.reshape(-1)
+            )
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "".join(_decode_string(item) for item in value)
+    return ""
+
+
+def _string_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, np.str_)):
+        decoded = _decode_string(value)
+        return [decoded] if decoded else []
+    if isinstance(value, np.ndarray):
+        if value.dtype.names is not None:
+            return []
+        if value.size == 0:
+            return []
+        if value.dtype.kind in "US":
+            items = [
+                _decode_string(item)
+                for item in value.reshape(-1)
+            ]
+            if (
+                value.dtype.kind == "U"
+                and value.dtype.itemsize <= 4
+                and len(items) > 1
+                and all(len(item) == 1 for item in items)
+            ):
+                return ["".join(items)]
+            return [item for item in items if item]
+        if value.dtype.kind == "O":
+            result: list[str] = []
+            for item in value.reshape(-1):
+                result.extend(_string_list(item))
+            return result
+        return []
+    if isinstance(value, (list, tuple)):
+        result: list[str] = []
+        for item in value:
+            result.extend(_string_list(item))
+        return result
+    return []
+
+
+def _bbox_from_row(row: Any) -> tuple[float, float, float, float] | None:
+    try:
+        values = np.asarray(row, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if values.size != 4:
+        return None
+    if not np.all(np.isfinite(values)):
+        return None
+    x, y, width, height = (float(value) for value in values)
+    if width <= 0.0 or height <= 0.0:
+        return None
+    return x, y, width, height
+
+
+def _scalar_number(value: Any) -> float | None:
+    try:
+        values = np.asarray(value, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if values.size != 1:
+        return None
+    number = float(values[0])
+    return number if math.isfinite(number) else None
+
+
+def _frame_boxes_from_value(value: Any) -> list[tuple[float, float, float, float]]:
+    """Extract pixel boxes for one frame from a nested MATLAB value."""
+
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, np.str_)):
+        return []
+
+    if isinstance(value, np.ndarray):
+        if value.dtype.names is not None:
+            return _boxes_from_struct_record(value)
+        if value.dtype.kind in "iuf":
+            array = np.squeeze(value)
+            if array.size == 0:
+                return []
+            while array.ndim > 2 and 1 in array.shape:
+                array = np.squeeze(array)
+            if array.ndim == 0:
+                return []
+            if array.ndim == 1:
+                if array.size == 4:
+                    box = _bbox_from_row(array)
+                    return [box] if box is not None else []
+                if array.size > 4 and array.size % 4 == 0:
+                    array = array.reshape(-1, 4)
+                else:
+                    return []
+            if array.ndim != 2:
+                return []
+            if array.shape[1] == 4:
+                rows = array
+            elif array.shape[0] == 4:
+                rows = array.T
+            else:
+                return []
+            boxes: list[tuple[float, float, float, float]] = []
+            for row in rows:
+                box = _bbox_from_row(row)
+                if box is not None:
+                    boxes.append(box)
+            return boxes
+        if value.dtype.kind == "O":
+            if value.size == 0:
+                return []
+            boxes: list[tuple[float, float, float, float]] = []
+            for item in value.reshape(-1):
+                boxes.extend(_frame_boxes_from_value(item))
+            return boxes
+        if value.dtype.kind in "US":
+            return []
+        return []
+
+    if isinstance(value, (list, tuple)):
+        try:
+            array = np.asarray(value)
+            if array.dtype.kind in "iuf" and array.size in (0, 4):
+                return _frame_boxes_from_value(array)
+        except (TypeError, ValueError):
+            pass
+        boxes: list[tuple[float, float, float, float]] = []
+        for item in value:
+            boxes.extend(_frame_boxes_from_value(item))
+        return boxes
+
+    if isinstance(value, dict):
+        return _boxes_from_struct_record(value)
+
+    return []
+
+
+def _coord_group_fields(
+    fields: Sequence[str],
+) -> list[tuple[str, str, str, str, str]]:
+    normalized = {
+        _norm_field_name(field): field for field in fields
+    }
+    groups = [
+        ("x", "y", "w", "h", "xywh"),
+        ("left", "top", "width", "height", "xywh"),
+        ("xmin", "ymin", "xmax", "ymax", "xyxy"),
+        ("left", "top", "right", "bottom", "xyxy"),
+    ]
+    matches: list[tuple[str, str, str, str, str]] = []
+    for first, second, third, fourth, kind in groups:
+        if all(name in normalized for name in (first, second, third, fourth)):
+            matches.append(
+                (
+                    normalized[first],
+                    normalized[second],
+                    normalized[third],
+                    normalized[fourth],
+                    kind,
+                )
+            )
+    return matches
+
+
+def _boxes_from_struct_record(
+    record: Any,
+) -> list[tuple[float, float, float, float]]:
+    fields: Sequence[str] | None
+    if isinstance(record, dict):
+        fields = tuple(record.keys())
+    else:
+        fields = getattr(getattr(record, "dtype", None), "names", None)
+    if not fields:
+        return []
+
+    boxes: list[tuple[float, float, float, float]] = []
+
+    for first, second, third, fourth, kind in _coord_group_fields(
+        fields
+    ):
+        values = [
+            _scalar_number(
+                _field_value(record, name)
+            )
+            for name in (first, second, third, fourth)
+        ]
+        if any(value is None for value in values):
+            continue
+        a, b, c, d = (
+            float(value) for value in values if value is not None
+        )
+        if kind == "xywh":
+            box = (a, b, c, d)
+        else:
+            box = (a, b, c - a, d - b)
+        if box[2] > 0.0 and box[3] > 0.0:
+            boxes.append(box)
+
+    for field in fields:
+        if _norm_field_name(field) not in _BOX_FIELD_NAMES:
+            continue
+        boxes.extend(
+            _frame_boxes_from_value(
+                _field_value(record, field)
+            )
+        )
+
+    return boxes
+
+
+def _label_names_from_record(
+    record: Any,
+    fields: Sequence[str] | None,
+) -> list[str]:
+    field = _find_field(fields, _LABEL_NAME_FIELD_NAMES)
+    if field is None:
+        return []
+    return _string_list(_field_value(record, field))
+
+
+def _frames_from_numeric(
+    value: Any,
+) -> list[list[tuple[float, float, float, float]]] | None:
+    if not isinstance(value, np.ndarray):
+        return None
+    if value.dtype.kind not in "iuf":
+        return None
+
+    array = value
+    if array.size == 0:
+        if array.ndim >= 2 and (
+            array.shape[-1] == 4 or array.shape[-2] == 4
+        ):
+            return []
+        return None
+    while array.ndim > 2 and 1 in array.shape:
+        array = np.squeeze(array)
+    if array.ndim == 1:
+        if array.size == 4:
+            box = _bbox_from_row(array)
+            return [[box] if box is not None else []]
+        return None
+    if array.ndim != 2:
+        return None
+    if array.shape[1] == 4:
+        rows = array
+    elif array.shape[0] == 4:
+        rows = array.T
+    else:
+        return None
+
+    frames: list[list[tuple[float, float, float, float]]] = []
+    for row in rows:
+        box = _bbox_from_row(row)
+        frames.append([box] if box is not None else [])
+    return frames
+
+
+def _frame_index(value: Any) -> int | None:
+    number = _scalar_number(value)
+    if number is None or number < 0.0 or not number.is_integer():
+        return None
+    return int(number)
+
+
+def _frames_from_struct(
+    value: np.ndarray,
+    frame_count: int | None = None,
+) -> list[list[tuple[float, float, float, float]]] | None:
+    fields = value.dtype.names or ()
+    if not fields:
+        return None
+    records = list(value.reshape(-1))
+
+    label_data_field = _find_field(
+        fields, _LABEL_DATA_FIELD_NAMES
+    )
+    if label_data_field is not None:
+        if len(records) == 1:
+            record = records[0]
+            parsed = _frames_from_label_data(
+                _field_value(record, label_data_field),
+                _label_names_from_record(record, fields),
+                frame_count=frame_count,
+            )
+            if parsed is not None:
+                return parsed
+        elif records:
+            combined: list[
+                list[tuple[float, float, float, float]]
+            ] = []
+            complete = True
+            for record in records:
+                parsed = _frames_from_label_data(
+                    _field_value(record, label_data_field),
+                    _label_names_from_record(record, fields),
+                    frame_count=frame_count,
+                )
+                if parsed is None:
+                    complete = False
+                    break
+                combined.extend(parsed)
+            if complete:
+                return combined
+
+    box_fields = [
+        field
+        for field in fields
+        if _norm_field_name(field) in _BOX_FIELD_NAMES
+    ]
+    coordinate_fields = _coord_group_fields(fields)
+
+    if box_fields or coordinate_fields:
+        frame_field = _find_field(fields, _FRAME_FIELD_NAMES)
+        if frame_field is not None and len(records) > 1:
+            grouped: dict[int, list[tuple[float, float, float, float]]] = {}
+            indices: list[int] = []
+            for record in records:
+                index = _frame_index(
+                    _field_value(record, frame_field)
+                )
+                if index is None:
+                    grouped = {}
+                    break
+                indices.append(index)
+                grouped.setdefault(index, []).extend(
+                    _boxes_from_struct_record(record)
+                )
+            if grouped:
+                if indices and min(indices) >= 1:
+                    grouped = {
+                        index - 1: boxes
+                        for index, boxes in grouped.items()
+                    }
+                maximum = max(grouped) if grouped else -1
+                return [
+                    grouped.get(index, [])
+                    for index in range(maximum + 1)
+                ]
+
+        return [
+            _boxes_from_struct_record(record)
+            for record in records
+        ]
+
+    if len(records) == 1:
+        for field in fields:
+            parsed = _frames_from_value(
+                _field_value(records[0], field),
+                frame_count=frame_count,
+            )
+            if parsed is not None:
+                return parsed
+
+    return None
+
+
+def _frames_from_cell(
+    value: np.ndarray,
+    label_names: Sequence[str] | None = None,
+    frame_count: int | None = None,
+) -> list[list[tuple[float, float, float, float]]] | None:
+    if value.dtype.kind != "O":
+        return None
+    if value.ndim == 0:
+        return _frames_from_value(
+            value.item(), frame_count=frame_count
+        )
+    while value.ndim > 2:
+        value = value.reshape(value.shape[0], -1)
+
+    if value.ndim == 1:
+        matrix = value.reshape(-1, 1)
+    else:
+        matrix = value
+
+    rows, columns = matrix.shape
+    names = list(label_names or [])
+    if names and len(names) == rows and len(names) != columns:
+        matrix = matrix.T
+        rows, columns = matrix.shape
+
+    names_are_columns = bool(names and len(names) == columns)
+    if (
+        not names_are_columns
+        and frame_count is not None
+        and frame_count > 1
+        and columns == frame_count
+        and rows != frame_count
+    ):
+        matrix = matrix.T
+        rows, columns = matrix.shape
+    elif (
+        not names
+        and rows == 1
+        and columns > 1
+        and (frame_count is None or frame_count == columns)
+    ):
+        matrix = matrix.T
+        rows, columns = matrix.shape
+
+    selected_columns = list(range(columns))
+    if names and len(names) == columns:
+        drone_columns = [
+            index
+            for index, name in enumerate(names)
+            if is_drone_label(name)
+        ]
+        if drone_columns:
+            selected_columns = drone_columns
+
+    frames: list[list[tuple[float, float, float, float]]] = []
+    for row_index in range(rows):
+        boxes: list[tuple[float, float, float, float]] = []
+        for column_index in selected_columns:
+            boxes.extend(
+                _frame_boxes_from_value(
+                    matrix[row_index, column_index]
+                )
+            )
+        frames.append(boxes)
+    return frames
+
+
+def _frames_from_label_data(
+    value: Any,
+    label_names: Sequence[str] | None = None,
+    frame_count: int | None = None,
+) -> list[list[tuple[float, float, float, float]]] | None:
+    names = list(label_names or [])
+    if isinstance(value, np.ndarray):
+        if value.dtype.names is not None:
+            return _frames_from_struct(
+                value, frame_count=frame_count
+            )
+        if value.dtype.kind in "iuf":
+            array = value
+            if array.ndim == 2 and names:
+                classes = len(names)
+                offset: int | None = None
+                if array.shape[1] == 4 * classes:
+                    offset = 0
+                elif array.shape[1] == 1 + 4 * classes:
+                    offset = 1
+                if offset is not None:
+                    selected = [
+                        index
+                        for index, name in enumerate(names)
+                        if is_drone_label(name)
+                    ] or list(range(classes))
+                    frames: list[
+                        list[tuple[float, float, float, float]]
+                    ] = []
+                    for row in array:
+                        boxes = []
+                        for class_index in selected:
+                            start = offset + class_index * 4
+                            box = _bbox_from_row(
+                                row[start : start + 4]
+                            )
+                            if box is not None:
+                                boxes.append(box)
+                        frames.append(boxes)
+                    return frames
+            return _frames_from_numeric(array)
+        if value.dtype.kind == "O":
+            return _frames_from_cell(
+                value, names, frame_count=frame_count
+            )
+        return None
+    if isinstance(value, dict):
+        return _frames_from_struct_dict(
+            value, frame_count=frame_count
+        )
+    if isinstance(value, (list, tuple)):
+        return _frames_from_cell(
+            np.asarray(value, dtype=object),
+            names,
+            frame_count=frame_count,
+        )
+    return None
+
+
+def _frames_from_struct_dict(
+    value: dict[str, Any],
+    frame_count: int | None = None,
+) -> list[list[tuple[float, float, float, float]]] | None:
+    fields = tuple(value.keys())
+    label_data_field = _find_field(
+        fields, _LABEL_DATA_FIELD_NAMES
+    )
+    if label_data_field is not None:
+        return _frames_from_label_data(
+            value[label_data_field],
+            _label_names_from_record(value, fields),
+            frame_count=frame_count,
+        )
+
+    box_fields = [
+        field
+        for field in fields
+        if _norm_field_name(field) in _BOX_FIELD_NAMES
+    ]
+    if box_fields:
+        boxes: list[tuple[float, float, float, float]] = []
+        for field in box_fields:
+            boxes.extend(_frame_boxes_from_value(value[field]))
+        return [boxes]
+
+    for field in fields:
+        parsed = _frames_from_value(
+            value[field], frame_count=frame_count
+        )
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _frames_from_value(
+    value: Any,
+    frame_count: int | None = None,
+) -> list[list[tuple[float, float, float, float]]] | None:
+    if isinstance(value, np.ndarray):
+        if value.dtype.names is not None:
+            return _frames_from_struct(
+                value, frame_count=frame_count
+            )
+        if value.dtype.kind in "iuf":
+            return _frames_from_numeric(value)
+        if value.dtype.kind == "O":
+            return _frames_from_cell(
+                value, frame_count=frame_count
+            )
+        if value.dtype.kind in "US":
+            return None
+        return None
+    if isinstance(value, dict):
+        return _frames_from_struct_dict(
+            value, frame_count=frame_count
+        )
+    if isinstance(value, (list, tuple)):
+        return _frames_from_cell(
+            np.asarray(value, dtype=object),
+            frame_count=frame_count,
+        )
+    return None
+
+
+def _frames_from_mat_document(
+    document: dict[str, Any],
+    frame_count: int | None = None,
+) -> list[list[tuple[float, float, float, float]]] | None:
+    candidates: list[
+        tuple[
+            int,
+            int,
+            str,
+            list[list[tuple[float, float, float, float]]],
+        ]
+    ] = []
+
+    for key, value in sorted(document.items()):
+        if str(key).startswith("__"):
+            continue
+        normalized = _norm_field_name(key)
+        if normalized in _VIDEO_METADATA_KEYS:
+            continue
+        frames = _frames_from_value(
+            value, frame_count=frame_count
+        )
+        if frames is None:
+            continue
+        box_count = sum(len(frame) for frame in frames)
+        hint = 0
+        if normalized in {
+            "bboxes",
+            "bbox",
+            "boxes",
+            "box",
+            "labels",
+            "labeldata",
+            "groundtruth",
+            "gt",
+            "annotations",
+        }:
+            hint = 2
+        elif any(
+            token in normalized
+            for token in ("box", "label", "annotation")
+        ):
+            hint = 1
+        candidates.append((box_count, hint, str(key), frames))
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda item: (item[0], item[1], item[2])
+    )
+    return candidates[-1][3]
+
+
+def _looks_like_mcos(document: dict[str, Any]) -> bool:
+    if "__function_workspace__" in document:
+        return True
+    for value in document.values():
+        if not isinstance(value, np.ndarray):
+            continue
+        names = value.dtype.names or ()
+        if {"s0", "s1", "s2", "arr"} <= set(names):
+            return True
+    return False
+
+
+def _frames_from_mcos_decoder(
+    path: Path,
+) -> list[list[tuple[float, float, float, float]]]:
+    try:
+        from mcos_decoder import load_groundtruth
+    except ImportError as error:
+        raise MatLabelError(
+            "this MAT file uses a MATLAB MCOS groundTruth object that "
+            "scipy.io.loadmat cannot decode; install mcos-decoder or "
+            "export the labels with MATLAB"
+        ) from error
+
+    try:
+        per_frame = load_groundtruth(str(path))
+    except Exception as error:
+        raise MatLabelError(
+            f"mcos-decoder could not read {path.name}: {error}"
+        ) from error
+
+    frames: list[list[tuple[float, float, float, float]]] = []
+    for item in per_frame:
+        if item is None:
+            frames.append([])
+            continue
+        frames.append(_frame_boxes_from_value(item))
+    return frames
+
+
+def load_mat_frame_boxes(
+    path: Path,
+    *,
+    frame_count: int | None = None,
+) -> list[list[tuple[float, float, float, float]]]:
+    """Load per-frame pixel ``[x, y, w, h]`` boxes from a MATLAB file.
+
+    The loader inspects the loaded variable names dynamically rather than
+    depending on a single dataset-specific key.  Supported shapes include
+    per-frame numeric ``[N, 4]`` arrays, MATLAB cell arrays, bounding-box
+    structs, and a ``groundTruth``-style struct with ``LabelData`` and
+    optional ``LabelNames``.
+    """
+
+    path = Path(path)
+    try:
+        from scipy.io import loadmat
+    except ImportError as error:
+        raise MatLabelError(
+            "scipy is required for MATLAB label ingestion: "
+            "pip install scipy"
+        ) from error
+
+    try:
+        document = loadmat(str(path))
+    except (OSError, ValueError) as error:
+        raise MatLabelError(
+            f"could not read MATLAB labels {path}: {error}"
+        ) from error
+
+    if not isinstance(document, dict):
+        raise MatLabelError(
+            f"MATLAB label file did not load as a mapping: {path}"
+        )
+
+    frames = _frames_from_mat_document(
+        document, frame_count=frame_count
+    )
+    if frames is not None:
+        return frames
+
+    if _looks_like_mcos(document):
+        return _frames_from_mcos_decoder(path)
+
+    raise MatLabelError(
+        f"no supported bounding-box array found in {path}; "
+        "expected per-frame [N,4] boxes, a cell array, or a "
+        "groundTruth/bounding-box struct"
     )
 
 
@@ -835,11 +1656,279 @@ def _collect_coco(
     return records
 
 
+def _parse_positive_prefixes(
+    value: str | Sequence[str],
+) -> tuple[str, ...]:
+    raw = (
+        value.split(",")
+        if isinstance(value, str)
+        else list(value)
+    )
+    prefixes: list[str] = []
+    for item in raw:
+        prefix = str(item).strip().upper()
+        if prefix and prefix not in prefixes:
+            prefixes.append(prefix)
+    if not prefixes:
+        raise ValueError("at least one positive video prefix is required")
+    return tuple(prefixes)
+
+
+def _video_files(source: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in source.rglob("*")
+        if path.is_file() and path.suffix.lower() == ".mp4"
+    )
+
+
+def _mat_label_path(video: Path) -> Path | None:
+    expected = video.with_name(f"{video.stem}_LABELS.mat")
+    if expected.is_file():
+        return expected
+    target = f"{video.stem}_LABELS.mat".casefold()
+    if video.parent.is_dir():
+        for candidate in sorted(video.parent.glob("*.mat")):
+            if candidate.name.casefold() == target:
+                return candidate
+    return None
+
+
+def _video_is_positive(
+    video: Path,
+    positive_prefixes: Sequence[str],
+) -> bool:
+    stem = video.stem.upper()
+    return any(stem.startswith(prefix) for prefix in positive_prefixes)
+
+
+def _require_opencv() -> Any:
+    try:
+        import cv2  # type: ignore[import-not-found]
+    except ImportError as error:
+        raise RuntimeError(
+            "opencv-python is required for MP4 dataset ingestion: "
+            "pip install opencv-python"
+        ) from error
+    return cv2
+
+
+def _collect_videos(
+    source: Path,
+    *,
+    source_index: int,
+    video_scratch: Path,
+    video_stride: int,
+    max_videos: int | None,
+    positive_prefixes: Sequence[str],
+    audit: dict[str, Any],
+) -> list[_ImageRecord]:
+    videos = _video_files(source)
+    if not videos:
+        return []
+
+    selected = videos[:max_videos] if max_videos is not None else videos
+    audit["videos_total"] += len(videos)
+    audit["videos_selected"] += len(selected)
+
+    has_positive = any(
+        _video_is_positive(video, positive_prefixes)
+        for video in selected
+    )
+    if has_positive:
+        try:
+            import scipy.io  # noqa: F401  # type: ignore[import-not-found]
+        except ImportError as error:
+            raise RuntimeError(
+                "scipy is required to parse *_LABELS.mat files: "
+                "pip install scipy"
+            ) from error
+
+    cv2 = _require_opencv()
+    video_scratch.mkdir(parents=True, exist_ok=True)
+    records: list[_ImageRecord] = []
+
+    video_metadata = {
+        "path": str(source),
+        "annotation_format": "video-mat",
+        "video_stride": video_stride,
+        "max_videos": max_videos,
+        "positive_prefixes": list(positive_prefixes),
+        "videos_total": len(videos),
+        "videos_selected": len(selected),
+    }
+    audit["source_metadata"].append(video_metadata)
+    audit["video_source_metadata"].append(video_metadata)
+
+    for video_order, video in enumerate(selected, start=1):
+        relative_video = _display_path(video, source)
+        label_path = _mat_label_path(video)
+        if label_path is None:
+            audit["videos_skipped"] += 1
+            audit["missing_label_files"].append(
+                relative_video
+            )
+            audit["warnings"].append(
+                f"missing MATLAB label file for {relative_video}"
+            )
+            continue
+
+        positive = _video_is_positive(
+            video, positive_prefixes
+        )
+        capture = cv2.VideoCapture(str(video))
+        if not capture.isOpened():
+            capture.release()
+            audit["videos_skipped"] += 1
+            audit["corrupt_videos"].append(relative_video)
+            continue
+
+        try:
+            frame_count_hint = int(
+                capture.get(cv2.CAP_PROP_FRAME_COUNT)
+            )
+        except (TypeError, ValueError):
+            frame_count_hint = 0
+        frame_count_hint = (
+            frame_count_hint if frame_count_hint > 0 else None
+        )
+
+        labels: list[
+            list[tuple[float, float, float, float]]
+        ] | None = None
+        if positive:
+            try:
+                labels = load_mat_frame_boxes(
+                    label_path,
+                    frame_count=frame_count_hint,
+                )
+            except MatLabelError as error:
+                capture.release()
+                audit["videos_skipped"] += 1
+                audit["invalid_label_files"].append(
+                    {
+                        "video": relative_video,
+                        "labels": _display_path(
+                            label_path, source
+                        ),
+                        "error": str(error),
+                    }
+                )
+                audit["warnings"].append(
+                    f"could not parse labels for {relative_video}: "
+                    f"{error}"
+                )
+                continue
+
+        frames_read = 0
+        frames_sampled = 0
+        try:
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                frame_index = frames_read
+                frames_read += 1
+                audit["video_frames_read"] += 1
+
+                if frame_index % video_stride != 0:
+                    continue
+
+                height, width = frame.shape[:2]
+                raw_boxes: list[
+                    tuple[float, float, float, float]
+                ] = []
+                if positive and labels is not None:
+                    if frame_index < len(labels):
+                        raw_boxes = labels[frame_index]
+
+                boxes: list[
+                    tuple[float, float, float, float]
+                ] = []
+                for raw_box in raw_boxes:
+                    box, error = _parse_coco_box(
+                        raw_box, width, height
+                    )
+                    if error == "out_of_bounds":
+                        audit["out_of_bounds_boxes"] += 1
+                        continue
+                    if error or box is None:
+                        audit["invalid_label_rows"] += 1
+                        continue
+                    boxes.append(box)
+                    audit["drone_boxes"] += 1
+                    _record_box(audit, box, width, height)
+
+                background = not boxes
+                if background:
+                    audit["negative_images"] += 1
+                    audit["background_negatives"] += 1
+                if positive:
+                    audit["video_positive_frames"] += 1
+                else:
+                    audit["video_negative_frames"] += 1
+
+                safe_stem = re.sub(
+                    r"[^A-Za-z0-9_.-]+",
+                    "_",
+                    video.stem,
+                )
+                frame_path = video_scratch / (
+                    f"v{source_index:03d}_"
+                    f"{video_order:04d}_{safe_stem}_"
+                    f"{frame_index:06d}.jpg"
+                )
+                if not cv2.imwrite(str(frame_path), frame):
+                    audit["warnings"].append(
+                        f"could not write extracted frame "
+                        f"{frame_index} from {relative_video}"
+                    )
+                    continue
+
+                records.append(
+                    _ImageRecord(
+                        key=(
+                            f"{source_index}:video:"
+                            f"{relative_video}:{frame_index}"
+                        ),
+                        image_path=frame_path,
+                        source=source,
+                        width=int(width),
+                        height=int(height),
+                        boxes=boxes,
+                        bird_only=False,
+                        background=background,
+                    )
+                )
+                audit["images_total"] += 1
+                audit["images_accepted"] += 1
+                audit["video_frames_sampled"] += 1
+                frames_sampled += 1
+        finally:
+            capture.release()
+
+        if frames_read == 0:
+            audit["videos_skipped"] += 1
+            audit["corrupt_videos"].append(relative_video)
+        else:
+            audit["videos_processed"] += 1
+            if frames_sampled == 0:
+                audit["warnings"].append(
+                    f"no frames sampled from {relative_video}"
+                )
+
+    return records
+
+
 def _collect_records(
     sources: Sequence[Path],
     *,
     drone_class: int,
     audit: dict[str, Any],
+    video_scratch: Path,
+    video_stride: int,
+    max_videos: int | None,
+    positive_prefixes: Sequence[str],
 ) -> list[_ImageRecord]:
     records: list[_ImageRecord] = []
 
@@ -848,6 +1937,19 @@ def _collect_records(
         if not source.is_dir():
             raise ValueError(f"dataset source is not a directory: {source}")
 
+        records.extend(
+            _collect_videos(
+                source,
+                source_index=source_index,
+                video_scratch=video_scratch,
+                video_stride=video_stride,
+                max_videos=max_videos,
+                positive_prefixes=positive_prefixes,
+                audit=audit,
+            )
+        )
+
+        videos = _video_files(source)
         coco_annotations = _find_coco_json(source)
         if coco_annotations:
             for annotation_path, data in coco_annotations:
@@ -861,7 +1963,16 @@ def _collect_records(
                         audit=audit,
                     )
                 )
-        else:
+        elif _image_files(source):
+            records.extend(
+                _collect_yolo(
+                    source,
+                    source_index=source_index,
+                    drone_class=drone_class,
+                    audit=audit,
+                )
+            )
+        elif not videos:
             records.extend(
                 _collect_yolo(
                     source,
@@ -1262,6 +2373,11 @@ def prepare_dataset(
     drone_class: int = 0,
     force: bool = False,
     synthetic_smoke: bool = False,
+    video_stride: int = DEFAULT_VIDEO_STRIDE,
+    max_videos: int | None = None,
+    positive_prefixes: str | Sequence[str] = (
+        DEFAULT_POSITIVE_VIDEO_PREFIXES
+    ),
 ) -> dict[str, Any]:
     """Normalize source datasets and write a deterministic prepared dataset."""
 
@@ -1273,6 +2389,13 @@ def prepare_dataset(
     fractions = _validate_fractions(
         train_fraction, val_fraction, test_fraction
     )
+    stride = int(video_stride)
+    if stride < 1:
+        raise ValueError("video_stride must be at least 1")
+    video_cap = None if max_videos is None else int(max_videos)
+    if video_cap is not None and video_cap < 1:
+        raise ValueError("max_videos must be at least 1")
+    prefixes = _parse_positive_prefixes(positive_prefixes)
 
     if not source_paths and not synthetic_smoke:
         raise ValueError("at least one dataset source is required")
@@ -1287,6 +2410,7 @@ def prepare_dataset(
             )
 
     temporary_source: tempfile.TemporaryDirectory[str] | None = None
+    video_scratch: tempfile.TemporaryDirectory[str] | None = None
     try:
         if synthetic_smoke:
             temporary_source = tempfile.TemporaryDirectory(
@@ -1309,10 +2433,17 @@ def prepare_dataset(
         output.mkdir(parents=True, exist_ok=True)
 
         audit = _empty_audit(source_paths)
+        video_scratch = tempfile.TemporaryDirectory(
+            prefix="aegis-vision-video-frames-"
+        )
         records = _collect_records(
             source_paths,
             drone_class=drone_class,
             audit=audit,
+            video_scratch=Path(video_scratch.name),
+            video_stride=stride,
+            max_videos=video_cap,
+            positive_prefixes=prefixes,
         )
 
         if not records:
@@ -1350,6 +2481,11 @@ def prepare_dataset(
             "definition": "max(box width, box height) at source resolution",
         }
         audit["synthetic_smoke"] = bool(synthetic_smoke)
+        audit["video_settings"] = {
+            "video_stride": stride,
+            "max_videos": video_cap,
+            "positive_prefixes": list(prefixes),
+        }
 
         audit_path = output / "dataset_audit.json"
         audit_path.write_text(
@@ -1363,6 +2499,8 @@ def prepare_dataset(
             "report": audit,
         }
     finally:
+        if video_scratch is not None:
+            video_scratch.cleanup()
         if temporary_source is not None:
             temporary_source.cleanup()
 
@@ -1372,8 +2510,8 @@ def parse_arguments(
 ) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Normalize public YOLO/COCO UAV datasets into a deterministic "
-            "single-class YOLO dataset."
+            "Normalize public YOLO, COCO, or MP4 + *_LABELS.mat UAV "
+            "datasets into a deterministic single-class YOLO dataset."
         )
     )
     parser.add_argument(
@@ -1381,7 +2519,8 @@ def parse_arguments(
         nargs="*",
         type=Path,
         help=(
-            "Downloaded YOLO (.txt) or COCO (.json) dataset directories."
+            "Downloaded YOLO (.txt), COCO (.json), or MP4 + "
+            "*_LABELS.mat dataset directories."
         ),
     )
     parser.add_argument(
@@ -1420,6 +2559,33 @@ def parse_arguments(
         help=(
             "Source class id to use when no drone-like class name is "
             "available (default: 0)."
+        ),
+    )
+    parser.add_argument(
+        "--video-stride",
+        type=int,
+        default=DEFAULT_VIDEO_STRIDE,
+        help=(
+            "Extract every Nth MP4 frame (default: "
+            f"{DEFAULT_VIDEO_STRIDE})."
+        ),
+    )
+    parser.add_argument(
+        "--max-videos",
+        type=int,
+        default=None,
+        help=(
+            "Optional cap on MP4 videos selected per source directory."
+        ),
+    )
+    parser.add_argument(
+        "--positive-prefixes",
+        default=DEFAULT_POSITIVE_VIDEO_PREFIXES,
+        help=(
+            "Comma-separated filename prefixes treated as drone "
+            "positives (default: "
+            f"{DEFAULT_POSITIVE_VIDEO_PREFIXES!r}). Other videos are "
+            "hard-negative frames with empty labels."
         ),
     )
     parser.add_argument(
@@ -1471,6 +2637,17 @@ def _print_summary(result: dict[str, Any]) -> None:
         f"out_of_bounds={report['out_of_bounds_boxes']} "
         f"invalid_rows={report['invalid_label_rows']}"
     )
+    if report.get("videos_total"):
+        print(
+            "Videos: "
+            f"total={report['videos_total']} "
+            f"selected={report['videos_selected']} "
+            f"processed={report['videos_processed']} "
+            f"skipped={report['videos_skipped']} "
+            f"frames={report['video_frames_sampled']} "
+            f"(positive={report['video_positive_frames']}, "
+            f"negative={report['video_negative_frames']})"
+        )
     for split in ("train", "val", "test"):
         stats = report["splits"].get(split, {})
         print(
@@ -1478,6 +2655,13 @@ def _print_summary(result: dict[str, Any]) -> None:
             f"{stats.get('drone_boxes', 0)} drone boxes, "
             f"{stats.get('negative_images', 0)} negatives"
         )
+    warnings = report.get("warnings", [])
+    if warnings:
+        print(f"Warnings: {len(warnings)}")
+        for warning in warnings[:5]:
+            print(f"  {warning}")
+        if len(warnings) > 5:
+            print(f"  ... {len(warnings) - 5} more")
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -1515,10 +2699,14 @@ def main(arguments: list[str] | None = None) -> int:
             drone_class=parsed.drone_class,
             force=parsed.force,
             synthetic_smoke=parsed.synthetic_smoke,
+            video_stride=parsed.video_stride,
+            max_videos=parsed.max_videos,
+            positive_prefixes=parsed.positive_prefixes,
         )
     except (
         FileExistsError,
         OSError,
+        RuntimeError,
         ValueError,
     ) as error:
         print(f"ERROR: {error}", file=sys.stderr)

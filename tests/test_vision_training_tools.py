@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -288,6 +289,224 @@ def test_coco_conversion_keeps_bird_hard_negatives_and_missing_images(
         for path in label_files
         if not path.read_text(encoding="utf-8").strip()
     )
+
+
+def test_video_cli_flags_and_positive_prefix_defaults() -> None:
+    defaults = prepare_dataset.parse_arguments([])
+    assert defaults.video_stride == 10
+    assert defaults.max_videos is None
+    assert defaults.positive_prefixes == "V_DRONE,IR_DRONE"
+
+    prefixes = prepare_dataset._parse_positive_prefixes(
+        defaults.positive_prefixes
+    )
+    assert prepare_dataset._video_is_positive(
+        Path("V_DRONE_001.mp4"), prefixes
+    )
+    assert prepare_dataset._video_is_positive(
+        Path("IR_DRONE_001.mp4"), prefixes
+    )
+    assert not prepare_dataset._video_is_positive(
+        Path("V_BIRD_001.mp4"), prefixes
+    )
+
+    custom = prepare_dataset.parse_arguments(
+        [
+            "data/datasets/video",
+            "--video-stride",
+            "5",
+            "--max-videos",
+            "3",
+            "--positive-prefixes",
+            "V_DRONE,CUSTOM_DRONE",
+        ]
+    )
+    assert custom.video_stride == 5
+    assert custom.max_videos == 3
+    assert custom.positive_prefixes == "V_DRONE,CUSTOM_DRONE"
+
+
+def test_mat_label_parser_reads_numeric_and_groundtruth_cells() -> None:
+    numeric = np.array(
+        [[8.0, 8.0, 16.0, 12.0], [0.0, 0.0, 0.0, 0.0]]
+    )
+    frames = prepare_dataset._frames_from_label_data(numeric)
+    assert frames == [
+        [(8.0, 8.0, 16.0, 12.0)],
+        [],
+    ]
+
+    label_data = np.empty((2, 2), dtype=object)
+    bird = np.array([[1.0, 1.0, 4.0, 4.0]])
+    drone = np.array([[8.0, 8.0, 16.0, 12.0]])
+    for row in range(2):
+        label_data[row, 0] = bird
+        label_data[row, 1] = drone.copy()
+
+    selected = prepare_dataset._frames_from_label_data(
+        label_data, ["bird", "drone"]
+    )
+    assert selected == [
+        [(8.0, 8.0, 16.0, 12.0)],
+        [(8.0, 8.0, 16.0, 12.0)],
+    ]
+
+    row_frames = np.empty((1, 3), dtype=object)
+    for column in range(3):
+        row_frames[0, column] = np.array(
+            [[8.0, 8.0, 16.0, 12.0]]
+        )
+    assert prepare_dataset._frames_from_label_data(
+        row_frames, frame_count=3
+    ) == [
+        [(8.0, 8.0, 16.0, 12.0)],
+        [(8.0, 8.0, 16.0, 12.0)],
+        [(8.0, 8.0, 16.0, 12.0)],
+    ]
+
+    document_frames = prepare_dataset._frames_from_mat_document(
+        {
+            "__header__": np.array([1]),
+            "someBoxes": np.array(
+                [[8.0, 8.0, 16.0, 12.0]]
+            ),
+        }
+    )
+    assert document_frames == [[(8.0, 8.0, 16.0, 12.0)]]
+
+    ground_truth_frames = prepare_dataset._frames_from_mat_document(
+        {
+            "groundTruth": {
+                "LabelData": np.array(
+                    [[8.0, 8.0, 16.0, 12.0]]
+                ),
+                "TimeStamps": np.array([[0.0]]),
+            }
+        }
+    )
+    assert ground_truth_frames == [[(8.0, 8.0, 16.0, 12.0)]]
+
+
+def test_mp4_mat_pairs_extract_positive_and_hard_negative_frames(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("scipy")
+    from scipy.io import savemat
+
+    cv2 = pytest.importorskip("cv2")
+
+    source = tmp_path / "Data" / "Video_V"
+    source.mkdir(parents=True)
+    frame_count = 5
+    width, height = 64, 48
+    boxes_by_stem = {
+        "V_DRONE_001": np.array(
+            [[8.0, 8.0, 16.0, 12.0]] * frame_count
+        ),
+        "V_BIRD_001": np.array(
+            [[20.0, 12.0, 8.0, 6.0]] * frame_count
+        ),
+    }
+
+    for stem, boxes in boxes_by_stem.items():
+        video_path = source / f"{stem}.mp4"
+        writer = cv2.VideoWriter(
+            str(video_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            10.0,
+            (width, height),
+        )
+        if not writer.isOpened():
+            writer.release()
+            pytest.skip("OpenCV MP4 writer is unavailable")
+
+        for index in range(frame_count):
+            frame = np.zeros((height, width, 3), dtype=np.uint8)
+            frame[:] = (180, 205, 230)
+            if stem.startswith("V_DRONE"):
+                cv2.rectangle(
+                    frame,
+                    (8, 8),
+                    (24, 20),
+                    (30, 30, 30),
+                    -1,
+                )
+            else:
+                cv2.ellipse(
+                    frame,
+                    (24, 15),
+                    (4, 3),
+                    0,
+                    0,
+                    360,
+                    (30, 30, 30),
+                    -1,
+                )
+            writer.write(frame)
+        writer.release()
+
+        savemat(
+            str(source / f"{stem}_LABELS.mat"),
+            {
+                "groundTruth": {
+                    "LabelData": boxes,
+                    "TimeStamps": np.arange(
+                        frame_count, dtype=float
+                    ).reshape(-1, 1),
+                }
+            },
+        )
+
+    output = tmp_path / "prepared-video"
+    result = prepare_dataset.prepare_dataset(
+        source,
+        output,
+        video_stride=2,
+        positive_prefixes="V_DRONE",
+    )
+    report = result["report"]
+
+    assert report["videos_total"] == 2
+    assert report["videos_selected"] == 2
+    assert report["videos_processed"] == 2
+    assert report["videos_skipped"] == 0
+    assert report["video_frames_sampled"] == 6
+    assert report["video_positive_frames"] == 3
+    assert report["video_negative_frames"] == 3
+    assert report["drone_boxes"] == 3
+    assert report["negative_images"] == 3
+    assert report["background_negatives"] == 3
+    assert report["out_of_bounds_boxes"] == 0
+    assert report["video_settings"] == {
+        "video_stride": 2,
+        "max_videos": None,
+        "positive_prefixes": ["V_DRONE"],
+    }
+
+    labels = list((output / "labels").rglob("*.txt"))
+    assert len(labels) == 6
+    positive_labels = [
+        path for path in labels if "V_DRONE_001" in path.name
+    ]
+    negative_labels = [
+        path for path in labels if "V_BIRD_001" in path.name
+    ]
+    assert len(positive_labels) == 3
+    assert len(negative_labels) == 3
+    assert all(
+        not path.read_text(encoding="utf-8").strip()
+        for path in negative_labels
+    )
+
+    for path in positive_labels:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        parts = lines[0].split()
+        assert parts[0] == "0"
+        assert float(parts[1]) == pytest.approx(0.25)
+        assert float(parts[2]) == pytest.approx(14.0 / 48.0, abs=1e-5)
+        assert float(parts[3]) == pytest.approx(0.25)
+        assert float(parts[4]) == pytest.approx(0.25)
 
 
 def test_yolo_class_name_fallback_accepts_inline_lists() -> None:
