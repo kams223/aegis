@@ -602,3 +602,18 @@ def test_console_page_is_served_as_utf8_html():
     head = response.text.split("<head>", 1)[1].lstrip()
     assert head.startswith('<meta charset="utf-8" />')
     assert "Aegis Operator Console" in response.text
+
+
+def test_console_script_is_served_from_its_relative_url():
+    from aegis.api.server import app as server_app
+
+    with TestClient(server_app) as server_client:
+        response = server_client.get("/console.js")
+
+    assert response.status_code == 200
+    assert (
+        response.headers["content-type"]
+        == "application/javascript; charset=utf-8"
+    )
+    assert "renderState" in response.text
+    assert "renderTacticalMap" in response.text
