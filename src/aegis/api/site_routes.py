@@ -106,9 +106,14 @@ def create_sites_router(
 
     @router.get("/{site_id}/snapshot", dependencies=authorized)
     async def site_snapshot(site_id: str) -> dict[str, Any]:
-        return await _await_site(
+        result = await _await_site(
             service_factory(), site_id, "snapshot"
         )
+
+        if isinstance(result, dict):
+            return {**result, "site_id": site_id}
+
+        return result
 
     @router.get(
         "/{site_id}/vehicles/{drone_id}/camera/frame",
