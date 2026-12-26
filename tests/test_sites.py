@@ -28,10 +28,26 @@ def _registry_file(tmp_path, document) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_the_example_registry_names_two_sites():
+def test_the_example_registry_names_three_sites():
     registry = _registry()
 
-    assert registry.ids == ["alpha", "bravo"]
+    assert registry.ids == [
+        "alpha",
+        "bamako-range-01",
+        "bravo",
+    ]
+
+
+def test_the_bamako_site_resolves_to_its_configuration():
+    registry = _registry()
+    config = registry.load("bamako-range-01")
+
+    assert registry.config_path("bamako-range-01") == Path(
+        "configs/site.json"
+    ).resolve()
+    assert config.terrain is not None
+    assert config.terrain.path == "configs/terrain/site_bamako.csv"
+    assert config.enu_origin.geo.lat == pytest.approx(12.6392)
 
 
 def test_a_site_resolves_to_its_configuration():
@@ -109,7 +125,11 @@ def _multi_site(tmp_path) -> MultiSiteService:
 def test_one_service_per_site(tmp_path):
     service = _multi_site(tmp_path)
 
-    assert service.site_ids == ["alpha", "bravo"]
+    assert service.site_ids == [
+        "alpha",
+        "bamako-range-01",
+        "bravo",
+    ]
     assert service.service("alpha") is not service.service("bravo")
 
 
@@ -153,7 +173,7 @@ async def test_the_snapshot_lists_every_site(tmp_path):
 
     ids = [site["site_id"] for site in snapshot["sites"]]
 
-    assert ids == ["alpha", "bravo"]
+    assert ids == ["alpha", "bamako-range-01", "bravo"]
 
     for site in snapshot["sites"]:
         assert "state" in site

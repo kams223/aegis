@@ -7,6 +7,10 @@
     {
       "site_id": "bravo",
       "config_path": "runtime.json"
+    },
+    {
+      "site_id": "bamako-range-01",
+      "config_path": "site.json"
     }
   ]
 }

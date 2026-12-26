@@ -1,6 +1,6 @@
 # Configurations
 
-Five configurations ship, and they are not interchangeable.
+Six configurations ship, and they are not interchangeable.
 
 | File | Purpose | Passes `--preflight`? |
 |---|---|---|
@@ -8,6 +8,7 @@ Five configurations ship, and they are not interchangeable.
 | `sitl.json` | PX4 SITL: two MAVLink vehicles, small operating volume | Yes |
 | `sitl-full.json` | Multi-vehicle SITL: sentinel/interceptor, bridges, terrain | Yes |
 | `site.example.json` | Template for a real site | Yes |
+| `site.json` | Bamako open-range field site with local terrain and onboard detector | Yes |
 | `edge-companion.json` | Example standalone companion-computer edge profile | Not applicable |
 
 ## Why `runtime.json` fails preflight
@@ -49,6 +50,23 @@ When you add sensors, revisit `degradation`. The thresholds decide how
 much of the picture must be intact before Aegis will designate or
 engage; `sensor_grace_s` is how long a sensor may be silent before it
 counts as lost.
+
+## Bamako open-range site
+
+`configs/site.json` configures `bamako-range-01`, an open test sector
+at 12.6392 N, -8.0029 W (340 m AMSL). Its ENU operating volume is the
+±1000 m square from -5 m to 150 m. A 150 m protected core sits inside an
+engagement ring that extends to 800 m, and the surveyed terrain is in
+`configs/terrain/site_bamako.csv` (0-18 m of relief, 30 m safety margin).
+The site also mounts the trained detector path
+`models/yolo11n_uav.onnx`; copy the exported weights there for live
+camera inference. If the file is absent, composition logs a warning and
+uses `StubDetector`, so preflight and tests remain runnable. The example
+multi-site registry mounts it as `bamako-range-01`.
+
+```bash
+python -m aegis.runtime --preflight --config configs/site.json
+```
 
 ## Edge companion (onboard interceptor)
 
