@@ -271,6 +271,67 @@ def test_invalid_environment_config_fails_loudly(
         create_app(database_path=tmp_path / "sessions.sqlite3")
 
 
+def test_snapshot_keeps_running_when_mavlink_is_disconnected(
+    tmp_path,
+):
+    service = AegisService(
+        config_path=Path("configs/site.json"),
+        database_path=tmp_path / "site-sessions.sqlite3",
+        scenario_factory=_close_scenario,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            await service.shutdown()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(create_console_router(lambda: service))
+
+    with TestClient(app) as client:
+        started = client.post(
+            "/console/api/session/start",
+            headers=_auth(),
+            json={
+                "scenario": "intruder",
+                "mode": "advisory",
+                "duration_s": 5.0,
+            },
+        )
+
+        assert started.status_code == 200
+
+        response = client.get(
+            "/console/api/snapshot", headers=_auth()
+        )
+
+    assert response.status_code == 200
+
+    fleet = response.json()["fleet"]
+
+    assert fleet
+
+    for vehicle in fleet:
+        assert vehicle["connected"] is False
+        assert vehicle["state"] == "disconnected"
+        assert vehicle["position"] == {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+        }
+        assert vehicle["x"] == 0.0
+        assert vehicle["y"] == 0.0
+        assert vehicle["z"] == 0.0
+        assert vehicle["authority"] in {
+            "safe",
+            "aegis",
+            "manual",
+        }
+        assert "error" in vehicle
+
+
 def test_snapshot_vehicles_expose_tactical_fields(
     client, service
 ):
