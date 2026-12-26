@@ -1,25 +1,40 @@
 """Tests for building a system from configuration."""
 
 import json
+import math
+from pathlib import Path
 
 import pytest
 
 from aegis.core.types import DroneRole, IffStatus
 from aegis.fleet.adapters.mavlink import MAVLinkDrone
+from aegis.perception.detector import StubDetector
 from aegis.runtime.composition import build_system
 from aegis.runtime.config import (
     DEFAULT_RUNTIME_CONFIG_PATH,
     SystemConfig,
 )
+from aegis.runtime.preflight import run_preflight
+from aegis.runtime.scenario import Scenario
+from aegis.runtime.simulator import SimulationRunner
+from aegis.runtime.sites import SiteRegistry
 from aegis.sensors.ground.acoustic import SimulatedAcousticArray
 from aegis.sensors.ground.camera import SimulatedGroundCamera
 from aegis.sensors.ground.radar import SimulatedGroundRadar
+from aegis.world_model.terrain import TerrainGrid
+
+SITE = Path("configs/site.json")
+SITE_REGISTRY = Path("configs/sites.example.json")
 
 
 def _document() -> dict:
     return json.loads(
         DEFAULT_RUNTIME_CONFIG_PATH.read_text(encoding="utf-8")
     )
+
+
+def _site_document() -> dict:
+    return json.loads(SITE.read_text(encoding="utf-8"))
 
 
 def _build(mutator=None):
@@ -101,6 +116,181 @@ def test_controller_limits_come_from_configuration():
     assert (
         system.interceptor_controller.handoff_range_m
         == pytest.approx(50.0)
+    )
+
+
+# ---------------------------------------------------------------------------
+# the Bamako field site
+# ---------------------------------------------------------------------------
+
+
+def test_bamako_site_configuration_is_preflight_ready():
+    config = SystemConfig.from_file(SITE)
+    report = run_preflight(config)
+
+    assert report.ready is True
+    assert report.blocking_failures == ()
+    assert report.warnings == ()
+
+    assert config.site_id == "bamako-range-01"
+
+    geo = config.enu_origin.geo
+
+    assert (geo.lat, geo.lon, geo.alt) == pytest.approx(
+        (12.6392, -8.0029, 340.0)
+    )
+
+    volume = config.operating_volume
+
+    assert volume is not None
+    assert volume.min_altitude_m == pytest.approx(-5.0)
+    assert volume.max_altitude_m == pytest.approx(150.0)
+    assert {
+        (float(x), float(y)) for x, y in volume.vertices
+    } == {
+        (-1000.0, -1000.0),
+        (1000.0, -1000.0),
+        (1000.0, 1000.0),
+        (-1000.0, 1000.0),
+    }
+
+    zones = {zone.name: zone for zone in config.geofences}
+    no_fly = zones["bamako_core_asset_no_fly"]
+    engagement = zones["bamako_engagement_ring_150_800"]
+
+    assert no_fly.zone_type.value == "no_fly"
+    assert no_fly.contains(100.0, 0.0, 50.0) is True
+    assert no_fly.contains(300.0, 0.0, 50.0) is False
+
+    assert engagement.zone_type.value == "engagement"
+    assert engagement.contains(0.0, 0.0, 50.0) is False
+    assert engagement.contains(500.0, 0.0, 50.0) is True
+    assert engagement.contains(900.0, 0.0, 50.0) is False
+
+    # The ring's outer and inner arcs are the configured 800 m / 150 m.
+    radii = [
+        math.hypot(x, y) for x, y in engagement.vertices
+    ]
+
+    assert min(radii) == pytest.approx(150.0, abs=0.01)
+    assert max(radii) == pytest.approx(800.0, abs=0.01)
+
+    fleet = {drone.drone_id: drone for drone in config.drones}
+
+    assert set(fleet) == {"sentinel_1", "interceptor_1"}
+    assert fleet["sentinel_1"].role == "sentinel"
+    assert fleet["interceptor_1"].role == "interceptor"
+    assert tuple(
+        fleet["sentinel_1"].params["patrol_sector"]
+    ) == pytest.approx((0.0, 150.0, 55.0))
+    assert config.controllers.handoff_range_m == pytest.approx(50.0)
+    assert (
+        config.controllers.engagement_range_m
+        == pytest.approx(12.0)
+    )
+
+    assert set(config.onboard_cameras) == {
+        "sentinel_1",
+        "interceptor_1",
+    }
+
+    for camera in config.onboard_cameras.values():
+        assert camera.model_path == "models/yolo11n_uav.onnx"
+        intrinsics = camera.intrinsics
+
+        assert (
+            intrinsics.fx,
+            intrinsics.fy,
+            intrinsics.cx,
+            intrinsics.cy,
+        ) == pytest.approx((600.0, 600.0, 320.0, 240.0))
+
+    assert config.terrain is not None
+    assert config.terrain.path == "configs/terrain/site_bamako.csv"
+    assert config.terrain.safety_margin_m == pytest.approx(30.0)
+
+    terrain = TerrainGrid.from_file(config.terrain.path)
+    samples = [
+        terrain.height_at(x, y)
+        for x in (-1000.0, -500.0, 0.0, 500.0, 1000.0)
+        for y in (-1000.0, -500.0, 0.0, 500.0, 1000.0)
+    ]
+
+    assert all(height is not None for height in samples)
+    assert min(samples) == pytest.approx(0.0)
+    assert max(samples) == pytest.approx(18.0)
+
+    assert config.engagement.require_human_confirmation is True
+    assert config.engagement.allow_kinetic_autonomous is False
+    assert config.engagement.auto_escalate_on_timeout is False
+    assert config.engagement.engagement_zones_only is True
+
+
+def test_bamako_site_terrain_sets_the_altitude_floor():
+    config = SystemConfig.from_file(SITE)
+
+    runner = SimulationRunner(
+        Scenario(
+            name="bamako-floor",
+            description="reach the terrain altitude floor",
+            duration_s=1.0,
+            targets=[],
+        ),
+        mode="advisory",
+        operator="none",
+        designate="none",
+        config=config,
+    )
+
+    terrain = runner.terrain
+
+    assert terrain is not None
+    assert terrain.bounds == (-1000.0, -1000.0, 1000.0, 1000.0)
+
+    controller = runner.components.interceptor_controller
+
+    assert controller.terrain is terrain
+    assert controller.safety_margin_m == pytest.approx(30.0)
+
+    ground = terrain.height_at(0.0, 0.0)
+
+    assert ground == pytest.approx(9.0)
+    assert controller._above_terrain(
+        0.0, 0.0, 0.0
+    ) == pytest.approx(39.0)
+    assert controller._above_terrain(
+        0.0, 0.0, 100.0
+    ) == pytest.approx(100.0)
+
+
+def test_bamako_site_mounts_in_the_multi_site_registry():
+    registry = SiteRegistry.from_file(SITE_REGISTRY)
+
+    assert "bamako-range-01" in registry.ids
+    assert registry.config_path("bamako-range-01") == SITE.resolve()
+
+    registered = registry.load("bamako-range-01")
+
+    assert registered.enu_origin.geo.lat == pytest.approx(12.6392)
+    assert registered.terrain is not None
+
+
+def test_a_missing_local_model_falls_back_to_the_stub(tmp_path):
+    document = _site_document()
+    missing_model = tmp_path / "missing.onnx"
+
+    for camera in document["onboard_cameras"].values():
+        camera["model_path"] = str(missing_model)
+
+    components = build_system(SystemConfig.from_dict(document))
+
+    assert set(components.onboard_cameras) == {
+        "sentinel_1",
+        "interceptor_1",
+    }
+    assert all(
+        isinstance(pipeline.detector, StubDetector)
+        for pipeline in components.onboard_cameras.values()
     )
 
 

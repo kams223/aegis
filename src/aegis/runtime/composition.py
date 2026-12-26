@@ -543,23 +543,49 @@ def _build_onboard_cameras(
             # this C2 process should not open or publish a camera.
             continue
 
-        try:
-            detector = factory(
-                camera.detector,
-                model=camera.model_path,
-                confidence=camera.min_confidence,
-            )
-        except ImportError:
-            # Keep the composition runnable in installations without the
-            # optional model framework; the pipeline simply detects nothing
-            # until a real detector is available.
+        model_path = Path(camera.model_path)
+        missing_local_model = (
+            camera.detector == "ultralytics"
+            and model_path.suffix.lower() in {".onnx", ".engine"}
+            and not model_path.is_file()
+        )
+
+        if missing_local_model:
+            # A checked-in site configuration may name an exported model
+            # that is deliberately not committed. Keep the data plane
+            # runnable and make the fallback visible in the logs.
             logger.warning(
-                "onboard camera for %s: detector %r unavailable; "
+                "onboard camera for %s: model %r not found; "
                 "falling back to the stub detector",
                 drone_id,
-                camera.detector,
+                camera.model_path,
             )
             detector = factory("stub")
+        else:
+            try:
+                detector = factory(
+                    camera.detector,
+                    model=camera.model_path,
+                    confidence=camera.min_confidence,
+                )
+            except Exception as error:
+                if camera.detector != "ultralytics":
+                    # A bad detector name should still be a loud
+                    # configuration error rather than a silent stub.
+                    raise
+
+                # Keep the composition runnable in installations
+                # without the optional model framework or when the
+                # model cannot be loaded. The pipeline detects nothing
+                # until a real detector is available.
+                logger.warning(
+                    "onboard camera for %s: detector %r unavailable "
+                    "(%s); falling back to the stub detector",
+                    drone_id,
+                    camera.detector,
+                    error,
+                )
+                detector = factory("stub")
 
         pipelines[drone_id] = OnboardCameraPipeline(
             detector,

@@ -210,6 +210,10 @@ class SystemConfig:
 
     schema_version: int = 1
 
+    # Optional human-readable site identifier. The multi-site registry
+    # owns routing; this lets a loaded configuration carry the same name.
+    site_id: str | None = None
+
     enu_origin: EnuOrigin = field(
         default_factory=lambda: EnuOrigin(
             geo=GeoPosition(lat=0.0, lon=0.0, alt=0.0)
@@ -320,6 +324,11 @@ class SystemConfig:
 
         config = cls(
             schema_version=schema_version,
+            site_id=(
+                None
+                if raw.get("site_id") is None
+                else _text(raw.get("site_id"), "site_id")
+            ),
             enu_origin=_parse_origin(raw.get("origin", {})),
             sensors=tuple(
                 _parse_sensor(entry, f"sensors[{index}]")
