@@ -92,6 +92,15 @@ def _build_app(service_factory) -> FastAPI:
             media_type="text/html; charset=utf-8",
         )
 
+    @application.get("/console.js", include_in_schema=False)
+    def console_script() -> FileResponse:
+        """Serve the script referenced by console.html from its root URL."""
+
+        return FileResponse(
+            STATIC_DIRECTORY / "console.js",
+            media_type="application/javascript; charset=utf-8",
+        )
+
     application.mount(
         "/dashboard",
         StaticFiles(
