@@ -24,6 +24,7 @@ from aegis.sensors.ground.radar import SimulatedGroundRadar
 from aegis.world_model.terrain import TerrainGrid
 
 SITE = Path("configs/site.json")
+SITE_SIM = Path("configs/site-sim.json")
 SITE_REGISTRY = Path("configs/sites.example.json")
 
 
@@ -224,6 +225,39 @@ def test_bamako_site_configuration_is_preflight_ready():
     assert config.engagement.allow_kinetic_autonomous is False
     assert config.engagement.auto_escalate_on_timeout is False
     assert config.engagement.engagement_zones_only is True
+
+
+def test_bamako_sim_site_uses_native_vehicles():
+    config = SystemConfig.from_file(SITE_SIM)
+    report = run_preflight(config)
+
+    assert report.ready is True
+    assert config.site_id == "bamako-range-01"
+    assert config.terrain is not None
+    assert config.terrain.path == "configs/terrain/site_bamako.csv"
+
+    assert {
+        drone.drone_id: drone.adapter for drone in config.drones
+    } == {
+        "sentinel_1": "aegis_native",
+        "interceptor_1": "aegis_native",
+    }
+    assert all(
+        camera.model_path == "models/yolo11n_uav.onnx"
+        for camera in config.onboard_cameras.values()
+    )
+
+    sentinel = next(
+        drone
+        for drone in config.drones
+        if drone.drone_id == "sentinel_1"
+    )
+
+    assert sentinel.params["patrol_sector"] == [
+        0.0,
+        150.0,
+        55.0,
+    ]
 
 
 def test_bamako_site_terrain_sets_the_altitude_floor():

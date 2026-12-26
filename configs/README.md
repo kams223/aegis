@@ -1,6 +1,6 @@
 # Configurations
 
-Six configurations ship, and they are not interchangeable.
+Seven configurations ship, and they are not interchangeable.
 
 | File | Purpose | Passes `--preflight`? |
 |---|---|---|
@@ -9,6 +9,7 @@ Six configurations ship, and they are not interchangeable.
 | `sitl-full.json` | Multi-vehicle SITL: sentinel/interceptor, bridges, terrain | Yes |
 | `site.example.json` | Template for a real site | Yes |
 | `site.json` | Bamako open-range field site with local terrain and onboard detector | Yes |
+| `site-sim.json` | Bamako simulation variant using native vehicles, no PX4 required | Yes |
 | `edge-companion.json` | Example standalone companion-computer edge profile | Not applicable |
 
 ## Why `runtime.json` fails preflight
@@ -63,9 +64,15 @@ The site also mounts the trained detector path
 camera inference. If the file is absent, composition logs a warning and
 uses `StubDetector`, so preflight and tests remain runnable. The example
 multi-site registry mounts it as `bamako-range-01`.
+`configs/site-sim.json` mirrors the Bamako origin, terrain, geofences,
+onboard detector, and ROE while replacing the MAVLink fleet with
+`aegis_native` simulated vehicles. Select it in the console server to
+exercise the same range without a flight controller or PX4.
 
 ```bash
 python -m aegis.runtime --preflight --config configs/site.json
+AEGIS_CONFIG_PATH=configs/site-sim.json \
+  python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
 ```
 
 ## Selecting the server configuration

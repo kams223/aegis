@@ -737,6 +737,50 @@ class AegisService:
         )
         return round(float(distance), 1)
 
+    def _disconnected_fleet_entry(
+        self,
+        runner: SimulationRunner,
+        drone_id: str,
+        role: str,
+        controller: Any,
+        error: ConnectionError,
+    ) -> dict[str, Any]:
+        """Describe a vehicle whose adapter cannot currently be reached."""
+
+        camera_pipeline = self._camera_pipeline(runner, drone_id)
+
+        return {
+            "drone_id": drone_id,
+            "role": role,
+            "connected": False,
+            "state": "disconnected",
+            "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "battery_pct": 0.0,
+            "authority": (
+                runner.components.authority.get(drone_id).value
+            ),
+            "flight_mode": "DISCONNECTED",
+            "guidance_phase": "idle",
+            "target_track_id": None,
+            "target_range_m": None,
+            "handoff_range_m": (
+                float(controller.handoff_range_m)
+                if role == "interceptor" and controller is not None
+                else None
+            ),
+            "engagement_range_m": (
+                float(controller.engagement_range_m)
+                if role == "interceptor" and controller is not None
+                else None
+            ),
+            "sentinel_lock_state": None,
+            "camera_status": self._camera_status(camera_pipeline),
+            "error": str(error),
+        }
+
     async def snapshot(self) -> dict[str, Any]:
         """Return everything an operator console needs to render."""
 
@@ -824,8 +868,22 @@ class AegisService:
         controller = runner.components.interceptor_controller
 
         for drone_id, drone in runner.components.drones.items():
-            telemetry = await drone.get_telemetry()
             role = drone.role.value
+
+            try:
+                telemetry = await drone.get_telemetry()
+            except ConnectionError as error:
+                fleet.append(
+                    self._disconnected_fleet_entry(
+                        runner,
+                        drone_id,
+                        role,
+                        controller,
+                        error,
+                    )
+                )
+                continue
+
             task = runner.components.fleet.get_task(drone_id)
 
             sentinel_lock: str | None = None
@@ -867,12 +925,16 @@ class AegisService:
                 {
                     "drone_id": drone_id,
                     "role": role,
+                    "connected": True,
                     "state": telemetry.state.value,
                     "position": {
                         "x": round(telemetry.x, 1),
                         "y": round(telemetry.y, 1),
                         "z": round(telemetry.z, 1),
                     },
+                    "x": round(telemetry.x, 1),
+                    "y": round(telemetry.y, 1),
+                    "z": round(telemetry.z, 1),
                     "battery_pct": round(telemetry.battery_pct, 1),
                     "authority": (
                         runner.components.authority.get(
