@@ -28,7 +28,10 @@ from aegis.core.types import IffStatus, TrackStatus
 from aegis.fleet.fleet_manager import TaskType
 from aegis.fleet.models import GuidancePhase
 from aegis.perception.camera_preview import encode_jpeg
-from aegis.runtime.config import SystemConfig
+from aegis.runtime.config import (
+    DEFAULT_RUNTIME_CONFIG_PATH,
+    SystemConfig,
+)
 from aegis.runtime.scenario import Scenario, get_scenario
 from aegis.runtime.simulator import (
     DESIGNATION_POLICIES,
@@ -44,10 +47,107 @@ from aegis.storage.session_repository import (
 
 logger = logging.getLogger(__name__)
 
+CONFIG_PATH_ENV = "AEGIS_CONFIG_PATH"
+DEFAULT_SITE_CONFIG_PATH = Path("configs/site.json")
+DEFAULT_SESSION_DATABASE_PATH = Path(
+    "outputs/data/aegis_runtime_sessions.sqlite3"
+)
+
 # How often the supervisor drains the runner into the database.
 PERSIST_INTERVAL_S = 0.2
 
 SERVICE_STATES = ("idle", "running", "completed", "stopped", "failed")
+
+
+# ---------------------------------------------------------------------------
+# configuration selection
+# ---------------------------------------------------------------------------
+
+
+def _config_location(
+    config_path: str | Path | None,
+) -> tuple[Path, str]:
+    """Resolve the configuration file and describe where it came from.
+
+    Precedence is explicit argument, ``AEGIS_CONFIG_PATH``, the shipped
+    Bamako site when present, and finally the generic runtime config.
+    """
+
+    if config_path is not None:
+        raw = os.fspath(config_path).strip()
+
+        if not raw:
+            raise ValueError("config_path must not be empty")
+
+        path = Path(raw).expanduser()
+
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"runtime configuration not found: {path} "
+                "(explicit config_path)"
+            )
+
+        return path, "explicit config_path"
+
+    environment = os.environ.get(CONFIG_PATH_ENV)
+
+    if environment and environment.strip():
+        path = Path(environment.strip()).expanduser()
+
+        try:
+            present = path.is_file()
+        except (OSError, ValueError) as error:
+            raise FileNotFoundError(
+                f"{CONFIG_PATH_ENV} is not a usable file path: "
+                f"{environment!r}: {error}"
+            ) from error
+
+        if not present:
+            raise FileNotFoundError(
+                f"{CONFIG_PATH_ENV} points to a missing runtime "
+                f"configuration: {path}"
+            )
+
+        return path, CONFIG_PATH_ENV
+
+    if DEFAULT_SITE_CONFIG_PATH.is_file():
+        return DEFAULT_SITE_CONFIG_PATH, "default site configuration"
+
+    return (
+        Path(DEFAULT_RUNTIME_CONFIG_PATH),
+        "default runtime configuration",
+    )
+
+
+def resolve_config_path(
+    config_path: str | Path | None = None,
+) -> Path:
+    """Return the selected runtime configuration path."""
+
+    path, _ = _config_location(config_path)
+    return path
+
+
+def load_runtime_config(
+    config_path: str | Path | None = None,
+) -> tuple[Path, SystemConfig]:
+    """Resolve, load, and validate the selected runtime configuration."""
+
+    path, source = _config_location(config_path)
+
+    try:
+        config = SystemConfig.from_file(path)
+    except FileNotFoundError as error:
+        raise FileNotFoundError(
+            f"runtime configuration not found: {path} ({source})"
+        ) from error
+    except ValueError as error:
+        raise ValueError(
+            f"invalid runtime configuration at {path} ({source}): "
+            f"{error}"
+        ) from error
+
+    return path, config
 
 
 class ServiceError(Exception):
@@ -157,18 +257,27 @@ class AegisService:
 
     def __init__(
         self,
-        config: SystemConfig,
-        database_path: Path,
-        config_path: str | None = None,
+        config: SystemConfig | None = None,
+        database_path: Path | None = None,
+        config_path: str | Path | None = None,
         scenario_factory: Callable[
             [str], Scenario
         ] = get_scenario,
     ) -> None:
+        if config is None:
+            resolved, config = load_runtime_config(config_path)
+            config_path = str(resolved)
+
+        if database_path is None:
+            database_path = DEFAULT_SESSION_DATABASE_PATH
+
         self.config = config
-        self.config_path = config_path
+        self.config_path = (
+            None if config_path is None else str(config_path)
+        )
         self._scenario_factory = scenario_factory
 
-        self.repository = SessionRepository(database_path)
+        self.repository = SessionRepository(Path(database_path))
         self.repository.initialize()
 
         self._runner: SimulationRunner | None = None
@@ -180,9 +289,31 @@ class AegisService:
         self._stop_requested = False
         self._lock = asyncio.Lock()
 
+    @classmethod
+    def from_config_path(
+        cls,
+        config_path: str | Path | None = None,
+        database_path: Path | None = None,
+        *,
+        scenario_factory: Callable[
+            [str], Scenario
+        ] = get_scenario,
+    ) -> "AegisService":
+        """Build a service from a path, environment, or site default."""
+
+        return cls(
+            config_path=config_path,
+            database_path=database_path,
+            scenario_factory=scenario_factory,
+        )
+
     # ------------------------------------------------------------------
     # status
     # ------------------------------------------------------------------
+
+    @property
+    def site_id(self) -> str | None:
+        return self.config.site_id
 
     @property
     def state(self) -> str:
@@ -284,7 +415,7 @@ class AegisService:
             duration_s,
         )
 
-        return self.repository.get_session(session_id) or {}
+        return self.get_session(session_id) or {}
 
     async def _supervise(
         self,
@@ -615,6 +746,8 @@ class AegisService:
             return {
                 "state": self._state,
                 "session_id": self._session_id,
+                "site_id": self.site_id,
+                "config_path": self.config_path,
                 "scenario": None,
                 "mode": None,
                 "operator": None,
@@ -846,6 +979,8 @@ class AegisService:
         return {
             "state": self._state,
             "session_id": self._session_id,
+            "site_id": self.site_id,
+            "config_path": self.config_path,
             "operator_name": (
                 os.environ.get("AEGIS_OPERATOR_NAME") or None
             ),
@@ -1154,10 +1289,30 @@ class AegisService:
     # ------------------------------------------------------------------
 
     def list_sessions(self, limit: int = 50) -> list[dict]:
-        return self.repository.list_sessions(limit=limit)
+        return [
+            self._session_payload(record)
+            for record in self.repository.list_sessions(limit=limit)
+            if record is not None
+        ]
 
     def get_session(self, session_id: str) -> dict | None:
-        return self.repository.get_session(session_id)
+        return self._session_payload(
+            self.repository.get_session(session_id)
+        )
+
+    def _session_payload(
+        self, record: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if record is None:
+            return None
+
+        payload = dict(record)
+        payload.setdefault("site_id", self.site_id)
+
+        if payload.get("config_path") is None:
+            payload["config_path"] = self.config_path
+
+        return payload
 
     def list_engagements(self, session_id: str) -> list[dict]:
         return self.repository.list_engagements(session_id)

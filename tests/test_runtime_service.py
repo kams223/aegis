@@ -6,6 +6,7 @@ server. Durations are kept short.
 """
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -92,6 +93,45 @@ async def test_start_session_is_recorded(tmp_path):
         assert snapshot["scenario"] == "intruder"
         assert snapshot["mode"] == "advisory"
 
+    finally:
+        await service.shutdown()
+
+
+async def test_service_resolves_site_metadata_from_config(
+    tmp_path,
+):
+    service = AegisService.from_config_path(
+        Path("configs/site.json"),
+        tmp_path / "site-sessions.sqlite3",
+    )
+
+    try:
+        snapshot = await service.snapshot()
+
+        assert service.site_id == "bamako-range-01"
+        assert snapshot["site_id"] == "bamako-range-01"
+        assert Path(snapshot["config_path"]) == Path(
+            "configs/site.json"
+        )
+    finally:
+        await service.shutdown()
+
+
+async def test_service_constructor_resolves_environment_config(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setenv(
+        "AEGIS_CONFIG_PATH", str(Path("configs/site.json"))
+    )
+    service = AegisService(
+        database_path=tmp_path / "env-sessions.sqlite3"
+    )
+
+    try:
+        assert service.site_id == "bamako-range-01"
+        assert Path(service.config_path) == Path(
+            "configs/site.json"
+        )
     finally:
         await service.shutdown()
 

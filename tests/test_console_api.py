@@ -5,6 +5,7 @@ what the system does, so authentication is tested before behaviour.
 """
 
 import base64
+import json
 import os
 import time
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from aegis.api.console_routes import create_console_router
+from aegis.api.server import create_app
 from aegis.perception.detector import Detection2D, StubDetector
 from aegis.perception.onboard_camera import OnboardCameraPipeline
 from aegis.runtime.config import (
@@ -147,6 +149,126 @@ def test_idle_snapshot(client):
     assert body["fleet"] == []
     assert "operating_volume" in body
     assert "geofences" in body
+    assert "site_id" in body
+    assert "config_path" in body
+
+
+def _server_client(tmp_path, **kwargs) -> TestClient:
+    return TestClient(
+        create_app(
+            database_path=tmp_path / "server-sessions.sqlite3",
+            **kwargs,
+        )
+    )
+
+
+def test_server_defaults_to_the_bamako_site(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv("AEGIS_CONFIG_PATH", raising=False)
+
+    with _server_client(tmp_path) as server_client:
+        response = server_client.get(
+            "/console/api/snapshot", headers=_auth()
+        )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["site_id"] == "bamako-range-01"
+    assert Path(body["config_path"]) == Path("configs/site.json")
+
+
+def test_server_falls_back_to_runtime_when_site_is_absent(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv("AEGIS_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(
+        "aegis.runtime.service.DEFAULT_SITE_CONFIG_PATH",
+        tmp_path / "site.json",
+    )
+
+    with _server_client(tmp_path) as server_client:
+        response = server_client.get(
+            "/console/api/snapshot", headers=_auth()
+        )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert Path(body["config_path"]) == Path("configs/runtime.json")
+    assert body["site_id"] is None
+
+
+def test_config_path_environment_overrides_the_site(
+    monkeypatch, tmp_path
+):
+    document = json.loads(
+        Path("configs/runtime.json").read_text(encoding="utf-8")
+    )
+    document["site_id"] = "override-range"
+    override = tmp_path / "override.json"
+    override.write_text(
+        json.dumps(document), encoding="utf-8"
+    )
+    monkeypatch.setenv("AEGIS_CONFIG_PATH", str(override))
+
+    with _server_client(tmp_path) as server_client:
+        response = server_client.get(
+            "/console/api/snapshot", headers=_auth()
+        )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["site_id"] == "override-range"
+    assert Path(body["config_path"]) == override
+
+
+def test_explicit_config_path_beats_the_environment(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv(
+        "AEGIS_CONFIG_PATH", str(tmp_path / "missing.json")
+    )
+
+    with _server_client(
+        tmp_path, config_path=Path("configs/site.json")
+    ) as server_client:
+        response = server_client.get(
+            "/console/api/snapshot", headers=_auth()
+        )
+
+    assert response.status_code == 200
+    assert response.json()["site_id"] == "bamako-range-01"
+
+
+def test_missing_environment_config_fails_loudly(
+    monkeypatch, tmp_path
+):
+    missing = tmp_path / "missing.json"
+    monkeypatch.setenv("AEGIS_CONFIG_PATH", str(missing))
+
+    with pytest.raises(
+        FileNotFoundError, match="AEGIS_CONFIG_PATH"
+    ) as error:
+        create_app(database_path=tmp_path / "sessions.sqlite3")
+
+    assert str(missing) in str(error.value)
+
+
+def test_invalid_environment_config_fails_loudly(
+    monkeypatch, tmp_path
+):
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("AEGIS_CONFIG_PATH", str(invalid))
+
+    with pytest.raises(ValueError, match="AEGIS_CONFIG_PATH"):
+        create_app(database_path=tmp_path / "sessions.sqlite3")
 
 
 def test_snapshot_vehicles_expose_tactical_fields(
@@ -249,6 +371,7 @@ def test_live_console_assets_expose_tactical_surfaces():
         "camera-canvas",
         "fleet-cards",
         "roe-bar",
+        "site-badge",
     ):
         assert f'id="{element_id}"' in html
 
@@ -257,6 +380,7 @@ def test_live_console_assets_expose_tactical_surfaces():
         "renderFleetCards",
         "renderRoeBar",
         "refreshCamera",
+        "snapshot.site_id",
         "/camera/frame?format=json",
         "/emergency-stop",
     ):

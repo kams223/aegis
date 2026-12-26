@@ -124,6 +124,7 @@ def test_a_site_snapshot_is_returned(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["state"] == "idle"
+    assert response.json()["site_id"] == "alpha"
 
 
 def test_an_unknown_site_is_a_404(monkeypatch):

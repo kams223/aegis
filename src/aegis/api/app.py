@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 
 from aegis.pipeline.run_manifest import validate_run_id
 from aegis.storage.run_history_store import (
@@ -38,14 +38,22 @@ DATABASE_PATH = DEFAULT_DATABASE_PATH
 QualityLevel = Literal["stable", "tentative", "weak"]
 
 
-app = FastAPI(
-    title="Aegis World Model API",
-    description=(
-        "Read-only situational-awareness API for tracked objects "
-        "and offline pipeline runs."
-    ),
-    version="0.6.0",
+APP_TITLE = "Aegis World Model API"
+APP_DESCRIPTION = (
+    "Read-only situational-awareness API for tracked objects "
+    "and offline pipeline runs."
 )
+APP_VERSION = "0.6.0"
+
+app = FastAPI(
+    title=APP_TITLE,
+    description=APP_DESCRIPTION,
+    version=APP_VERSION,
+)
+
+# Reused by ``aegis.api.server.create_app`` so every server factory
+# builds the same API surface, not just the console routes.
+world_model_router = APIRouter()
 
 
 def build_run_history_store() -> RunHistoryStore:
@@ -443,20 +451,20 @@ def load_archived_run(run_id: str) -> dict:
     return manifest
 
 
-@app.get("/")
+@world_model_router.get("/")
 def root() -> dict:
     """Return basic API information."""
 
     return {
         "service": "Aegis World Model API",
-        "version": app.version,
+        "version": APP_VERSION,
         "documentation": "/docs",
         "latest_run": "/runs/latest",
         "run_history": "/runs",
     }
 
 
-@app.get("/health")
+@world_model_router.get("/health")
 def health() -> dict:
     """Report service and generated-data availability."""
 
@@ -523,7 +531,7 @@ def health() -> dict:
     }
 
 
-@app.get("/statistics")
+@world_model_router.get("/statistics")
 def statistics() -> dict:
     """Return aggregate world-model statistics."""
 
@@ -557,7 +565,7 @@ def statistics() -> dict:
     }
 
 
-@app.get("/tracks")
+@world_model_router.get("/tracks")
 def list_tracks(
     quality: QualityLevel | None = Query(default=None),
     minimum_confidence: float = Query(
@@ -603,7 +611,7 @@ def list_tracks(
     }
 
 
-@app.get("/tracks/{track_id}")
+@world_model_router.get("/tracks/{track_id}")
 def get_track(track_id: int) -> dict:
     """Return one track by its persistent tracking ID."""
 
@@ -619,7 +627,7 @@ def get_track(track_id: int) -> dict:
     )
 
 
-@app.get("/runs")
+@world_model_router.get("/runs")
 def list_runs(
     limit: int = Query(
         default=50,
@@ -655,14 +663,14 @@ def list_runs(
     }
 
 
-@app.get("/runs/latest")
+@world_model_router.get("/runs/latest")
 def latest_run() -> dict:
     """Return the latest offline pipeline run manifest."""
 
     return load_run_manifest()
 
 
-@app.get("/runs/{run_id}")
+@world_model_router.get("/runs/{run_id}")
 def get_run(run_id: str) -> dict:
     """Return one pipeline run from active storage."""
 
@@ -686,3 +694,6 @@ def validate_run_id_for_api(run_id: str) -> str:
             status_code=400,
             detail=str(error),
         ) from error
+
+
+app.include_router(world_model_router)

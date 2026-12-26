@@ -82,6 +82,12 @@ function renderState(snapshot) {
   badge.textContent = state;
   badge.className = "pill " + state;
 
+  const siteBadge = document.getElementById("site-badge");
+  if (siteBadge) {
+    siteBadge.textContent = "site: " + (snapshot.site_id || "unassigned");
+    siteBadge.title = snapshot.config_path || "Active runtime configuration";
+  }
+
   document.getElementById("session").textContent = snapshot.session_id || "—";
   document.getElementById("elapsed").textContent =
     (snapshot.elapsed_s || 0).toFixed(1) + " s";

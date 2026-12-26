@@ -21,6 +21,11 @@
     background: var(--panel);
   }
   header h1 { font-size: 15px; margin: 0; letter-spacing: .08em; }
+  .site-badge {
+    font-size: 11px; color: var(--accent); border: 1px solid var(--line);
+    border-radius: 10px; padding: 2px 8px; letter-spacing: .04em;
+    white-space: nowrap;
+  }
   header nav { margin-left: auto; display: flex; gap: 14px; }
   header a { color: var(--muted); text-decoration: none; font-size: 12px; }
   header a:hover { color: var(--accent); }
@@ -117,6 +122,7 @@
 <body>
 <header>
   <h1>AEGIS &middot; OPERATOR CONSOLE</h1>
+  <span id="site-badge" class="site-badge" title="Active site">site: —</span>
   <nav>
     <a href="/dashboard/">world model</a>
     <a href="/dashboard/compare.html">comparison</a>

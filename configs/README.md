@@ -68,6 +68,41 @@ multi-site registry mounts it as `bamako-range-01`.
 python -m aegis.runtime --preflight --config configs/site.json
 ```
 
+## Selecting the server configuration
+
+`aegis.api.server:app` resolves its runtime configuration in this order:
+
+1. an explicit `create_app(config_path=...)` argument;
+2. `AEGIS_CONFIG_PATH` when it is non-empty;
+3. `configs/site.json` when that file exists;
+4. `configs/runtime.json` as the legacy fallback.
+
+The default therefore launches the Bamako range, its terrain grid, and
+the configured onboard detector. A missing or invalid path selected by
+`AEGIS_CONFIG_PATH` fails server startup rather than falling back
+silently. The active site and file are exposed as `site_id` and
+`config_path` in `/console/api/snapshot`, and the console header shows
+the `site_id` badge.
+
+```bash
+export AEGIS_CONSOLE_TOKEN="replace-with-a-secret"
+python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
+
+# Use another shipped configuration for the same server entry point.
+AEGIS_CONFIG_PATH=configs/sitl-full.json \
+  python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
+
+AEGIS_CONFIG_PATH=configs/camera-only.json \
+  python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
+```
+
+On PowerShell set the variable first:
+
+```powershell
+$env:AEGIS_CONFIG_PATH = "configs/sitl-full.json"
+python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
+```
+
 ## Edge companion (onboard interceptor)
 
 `edge-companion.json` is an example deployment profile for the standalone

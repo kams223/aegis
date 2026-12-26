@@ -84,7 +84,7 @@ class MultiSiteService:
 
         for site_id in self.site_ids:
             snapshot = await self.service(site_id).snapshot()
-            sites.append({"site_id": site_id, **snapshot})
+            sites.append({**snapshot, "site_id": site_id})
 
         return {
             "sites": sites,
