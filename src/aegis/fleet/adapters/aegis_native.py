@@ -96,8 +96,11 @@ class AegisNativeDrone(DroneInterface):
         home_y: float = 0.0,
         home_z: float = 0.0,
         max_accel_mps2: float = 15.0,
+        max_speed_mps: float = 25.0,
+        climb_rate_mps: float | None = None,
         max_climb_mps: float = 8.0,
         max_descent_mps: float = 6.0,
+        nav_gain: float = 4.0,
         wind_mps: tuple[float, float, float] = (0.0, 0.0, 0.0),
         motor_time_constant_s: float = 0.2,
         drag_coefficient: float = 0.002,
@@ -114,6 +117,9 @@ class AegisNativeDrone(DroneInterface):
             role=role,
             capabilities=capabilities,
         )
+        if climb_rate_mps is not None:
+            max_climb_mps = climb_rate_mps
+
         self._home = (home_x, home_y, home_z)
         self._connected = False
         self._state = DroneState.IDLE
@@ -133,7 +139,9 @@ class AegisNativeDrone(DroneInterface):
 
         # flight envelope: the simulated vehicle now has inertia
         self._max_accel_mps2 = max_accel_mps2
+        self._max_speed_mps = max_speed_mps
         self._max_climb_mps = max_climb_mps
+        self._nav_gain = nav_gain
         self._max_descent_mps = max_descent_mps
         self._wind_mps = wind_mps
         self._motor_time_constant_s = max(
@@ -235,6 +243,18 @@ class AegisNativeDrone(DroneInterface):
             battery_pct=self._battery_pct,
             gps_fix=self._gps_fix,
         )
+
+    @property
+    def max_speed_mps(self) -> float:
+        return self._max_speed_mps
+
+    @property
+    def nav_gain(self) -> float:
+        return self._nav_gain
+
+    @property
+    def climb_rate_mps(self) -> float:
+        return self._max_climb_mps
 
     @property
     def battery_pct(self) -> float:
@@ -408,6 +428,8 @@ class AegisNativeDrone(DroneInterface):
             self._edge_controller = EdgeTerminalController(
                 self,
                 self._camera_intrinsics,
+                navigation_constant=self._nav_gain,
+                max_horizontal_speed_mps=self._max_speed_mps,
                 max_vertical_speed_mps=self._max_climb_mps,
             )
 

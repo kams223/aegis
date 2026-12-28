@@ -28,12 +28,13 @@ def _registry_file(tmp_path, document) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_the_example_registry_names_three_sites():
+def test_the_example_registry_names_four_sites():
     registry = _registry()
 
     assert registry.ids == [
         "alpha",
         "bamako-range-01",
+        "bamako-swarm",
         "bravo",
     ]
 
@@ -48,6 +49,22 @@ def test_the_bamako_site_resolves_to_its_configuration():
     assert config.terrain is not None
     assert config.terrain.path == "configs/terrain/site_bamako.csv"
     assert config.enu_origin.geo.lat == pytest.approx(12.6392)
+
+
+def test_the_bamako_swarm_site_resolves_to_its_configuration():
+    registry = _registry()
+    config = registry.load("bamako-swarm")
+
+    assert registry.config_path("bamako-swarm") == Path(
+        "configs/bamako-swarm.json"
+    ).resolve()
+    assert {drone.drone_id for drone in config.drones} == {
+        "sentinel_1",
+        "sentinel_2",
+        "interceptor_1",
+        "interceptor_2",
+        "interceptor_3",
+    }
 
 
 def test_a_site_resolves_to_its_configuration():
@@ -128,6 +145,7 @@ def test_one_service_per_site(tmp_path):
     assert service.site_ids == [
         "alpha",
         "bamako-range-01",
+        "bamako-swarm",
         "bravo",
     ]
     assert service.service("alpha") is not service.service("bravo")
@@ -173,7 +191,12 @@ async def test_the_snapshot_lists_every_site(tmp_path):
 
     ids = [site["site_id"] for site in snapshot["sites"]]
 
-    assert ids == ["alpha", "bamako-range-01", "bravo"]
+    assert ids == [
+        "alpha",
+        "bamako-range-01",
+        "bamako-swarm",
+        "bravo",
+    ]
 
     for site in snapshot["sites"]:
         assert "state" in site

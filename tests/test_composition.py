@@ -16,7 +16,7 @@ from aegis.runtime.config import (
     SystemConfig,
 )
 from aegis.runtime.preflight import run_preflight
-from aegis.runtime.scenario import Scenario, SimTarget
+from aegis.runtime.scenario import Scenario, SimTarget, get_scenario
 from aegis.runtime.simulator import SimulationRunner
 from aegis.runtime.sites import SiteRegistry
 from aegis.sensors.ground.acoustic import SimulatedAcousticArray
@@ -26,6 +26,8 @@ from aegis.world_model.terrain import TerrainGrid
 
 SITE = Path("configs/site.json")
 SITE_SIM = Path("configs/site-sim.json")
+BAMAKO_SWARM = Path("configs/bamako-swarm.json")
+BAMAKO_SWARM_SIM = Path("configs/bamako-swarm-sim.json")
 SITE_REGISTRY = Path("configs/sites.example.json")
 
 
@@ -339,6 +341,225 @@ async def test_bamako_sim_sentinel_investigates_above_threshold():
     assert task.target_id is not None
     assert report.iff_counts.get("unknown", 0) == 1
     assert report.engagement_states == {}
+
+
+@pytest.mark.parametrize(
+    ("path", "adapter"),
+    (
+        (BAMAKO_SWARM, "mavlink"),
+        (BAMAKO_SWARM_SIM, "aegis_native"),
+    ),
+)
+def test_bamako_swarm_configurations_are_preflight_ready(
+    path, adapter,
+):
+    config = SystemConfig.from_file(path)
+    report = run_preflight(config)
+
+    assert report.ready is True
+    assert config.site_id == "bamako-swarm"
+
+    assert config.enu_origin.geo.lat == pytest.approx(12.6392)
+    assert config.enu_origin.geo.lon == pytest.approx(-8.0029)
+    assert config.enu_origin.geo.alt == pytest.approx(340.0)
+    assert config.terrain is not None
+    assert config.terrain.path == "configs/terrain/site_bamako.csv"
+    assert config.terrain.safety_margin_m == pytest.approx(30.0)
+
+    assert config.engagement.max_simultaneous_engagements == 3
+    assert config.engagement.min_threat_for_engagement == (
+        pytest.approx(0.30)
+    )
+    assert config.engagement.require_human_confirmation is True
+    assert config.engagement.allow_kinetic_autonomous is False
+
+    ring = next(
+        zone
+        for zone in config.geofences
+        if zone.zone_type.value == "engagement"
+    )
+
+    assert ring.allow_designation is True
+    assert config.controllers.handoff_range_m == pytest.approx(100.0)
+    assert config.controllers.engagement_range_m == pytest.approx(12.0)
+    assert config.controllers.interceptor_speed_mps == pytest.approx(
+        45.0
+    )
+
+    fleet = {drone.drone_id: drone for drone in config.drones}
+
+    assert set(fleet) == {
+        "sentinel_1",
+        "sentinel_2",
+        "interceptor_1",
+        "interceptor_2",
+        "interceptor_3",
+    }
+    assert fleet["sentinel_1"].role == "sentinel"
+    assert fleet["sentinel_2"].role == "sentinel"
+    assert fleet["sentinel_1"].adapter == adapter
+    assert all(
+        fleet[drone_id].role == "interceptor"
+        for drone_id in (
+            "interceptor_1",
+            "interceptor_2",
+            "interceptor_3",
+        )
+    )
+    assert all(
+        drone.adapter == adapter for drone in config.drones
+    )
+
+    guidance = {
+        "interceptor_1": (45.0, 25.0, 100.0, 4.5),
+        "interceptor_2": (38.0, 20.0, 0.0, None),
+        "interceptor_3": (42.0, 22.0, 75.0, 4.2),
+    }
+
+    for drone_id, expected in guidance.items():
+        drone = fleet[drone_id]
+        speed, climb, handoff, nav_gain = expected
+
+        assert drone.speed_mps == pytest.approx(speed)
+        assert drone.max_speed_mps == pytest.approx(speed)
+        assert drone.climb_rate_mps == pytest.approx(climb)
+        assert drone.max_climb_mps == pytest.approx(climb)
+        assert drone.handoff_range_m == pytest.approx(handoff)
+        assert drone.params["speed_mps"] == pytest.approx(speed)
+        assert drone.params["max_speed_mps"] == pytest.approx(speed)
+        assert drone.params["climb_rate_mps"] == pytest.approx(climb)
+        assert drone.params["handoff_range_m"] == pytest.approx(
+            handoff
+        )
+
+        if nav_gain is None:
+            assert drone.nav_gain is None
+        else:
+            assert drone.nav_gain == pytest.approx(nav_gain)
+            assert drone.params["nav_gain"] == pytest.approx(
+                nav_gain
+            )
+
+    if adapter == "mavlink":
+        ports = sorted(
+            int(drone.params["connection"].rsplit(":", 1)[1])
+            for drone in config.drones
+        )
+
+        assert ports == [14540, 14541, 14542, 14543, 14544]
+    else:
+        assert all(
+            "connection" not in drone.params
+            for drone in config.drones
+        )
+
+    expected_cameras = {
+        "sentinel_1": (25.0, -30.0),
+        "sentinel_2": (12.0, -30.0),
+        "interceptor_1": (25.0, 0.0),
+        "interceptor_3": (12.0, 0.0),
+    }
+
+    assert set(config.onboard_cameras) == set(expected_cameras)
+    assert "interceptor_2" not in config.onboard_cameras
+
+    for drone_id, (rate, pitch) in expected_cameras.items():
+        camera = config.onboard_cameras[drone_id]
+
+        assert camera.rate_hz == pytest.approx(rate)
+        assert camera.mount_pitch_deg == pytest.approx(pitch)
+        assert camera.model_path == "models/yolo11n_uav.onnx"
+
+
+def test_bullet_edge_profile_matches_primary_interceptor():
+    profile = json.loads(
+        Path("configs/edge-bullet.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert profile["rate_hz"] == pytest.approx(50.0)
+    assert profile["nav_gain"] == pytest.approx(4.5)
+    assert profile["max_speed_mps"] == pytest.approx(45.0)
+    assert profile["deadman_timeout_s"] == pytest.approx(0.5)
+    assert profile["model"] == "models/yolo11n_uav.onnx"
+
+
+def test_bamako_swarm_simulation_wires_vehicle_guidance():
+    config = SystemConfig.from_file(BAMAKO_SWARM_SIM)
+    components = build_system(config)
+    controller = components.interceptor_controller
+
+    assert {
+        drone_id: (
+            pipeline.camera_rate_hz,
+            pipeline.mount_pitch_deg,
+        )
+        for drone_id, pipeline in (
+            components.onboard_cameras.items()
+        )
+    } == {
+        "sentinel_1": (25.0, -30.0),
+        "sentinel_2": (12.0, -30.0),
+        "interceptor_1": (25.0, 0.0),
+        "interceptor_3": (12.0, 0.0),
+    }
+
+    expected = {
+        "interceptor_1": (45.0, 25.0, 100.0, 4.5),
+        "interceptor_2": (38.0, 20.0, 0.0, 4.0),
+        "interceptor_3": (42.0, 22.0, 75.0, 4.2),
+    }
+
+    for drone_id, values in expected.items():
+        speed, climb, handoff, nav_gain = values
+        inner = components.drones[drone_id].inner
+
+        assert inner.max_speed_mps == pytest.approx(speed)
+        assert inner.climb_rate_mps == pytest.approx(climb)
+        assert inner.nav_gain == pytest.approx(nav_gain)
+        assert controller.handoff_range_for(
+            drone_id
+        ) == pytest.approx(handoff)
+        assert controller.engagement_speed_for(
+            drone_id
+        ) == pytest.approx(speed)
+
+
+async def test_bamako_swarm_simulation_engages_three_threats():
+    config = SystemConfig.from_file(BAMAKO_SWARM_SIM)
+
+    runner = SimulationRunner(
+        get_scenario("swarm"),
+        mode="supervised",
+        operator="approve",
+        designate="zone",
+        config=config,
+    )
+
+    assert set(runner.components.drones) == {
+        "sentinel_1",
+        "sentinel_2",
+        "interceptor_1",
+        "interceptor_2",
+        "interceptor_3",
+    }
+    assert runner.components.sentinel_controller._patrol_sectors == {
+        "sentinel_1": (0.0, 200.0, 60.0),
+        "sentinel_2": (180.0, -150.0, 50.0),
+    }
+
+    report = await runner.run(10.0)
+    records = runner.components.engagements.all_records()
+
+    assert len(records) == 3
+    assert {record.interceptor_id for record in records} == {
+        "interceptor_1",
+        "interceptor_2",
+        "interceptor_3",
+    }
+    assert sum(report.engagement_states.values()) == 3
+    assert report.iff_counts.get("hostile", 0) >= 3
 
 
 def test_bamako_site_terrain_sets_the_altitude_floor():

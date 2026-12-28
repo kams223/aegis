@@ -11,6 +11,10 @@
     {
       "site_id": "bamako-range-01",
       "config_path": "site.json"
+    },
+    {
+      "site_id": "bamako-swarm",
+      "config_path": "bamako-swarm.json"
     }
   ]
 }

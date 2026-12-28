@@ -46,6 +46,7 @@ from aegis.fleet.models import (
 )
 from aegis.fleet.sentinel_controller import SentinelController
 from aegis.fleet.task_assigner import TaskAssigner
+from aegis.runtime.composition import build_system
 from aegis.runtime.config import SystemConfig
 from aegis.runtime.scenario import Scenario, SimTarget
 from aegis.runtime.simulator import SimulationRunner
@@ -259,6 +260,74 @@ def _track(**kwargs) -> UnifiedTrack:
     )
     data.update(kwargs)
     return UnifiedTrack(**data)
+
+
+async def test_ground_guided_interceptor_completes_in_mid_course():
+    config = SystemConfig.from_file(
+        Path("configs/bamako-swarm-sim.json")
+    )
+    components = build_system(config)
+    controller = components.interceptor_controller
+
+    assert controller.handoff_range_for("interceptor_2") == (
+        pytest.approx(0.0)
+    )
+    assert controller.engagement_speed_for("interceptor_2") == (
+        pytest.approx(38.0)
+    )
+
+    components.authority.grant(
+        "interceptor_2", reason="ground-guided test"
+    )
+    track = _track(
+        track_id="T-GG",
+        x=60.0,
+        y=0.0,
+        z=20.0,
+        vx=0.0,
+        vy=0.0,
+        vz=0.0,
+    )
+    record = components.engagements.queue(
+        track,
+        "interceptor_2",
+        CountermeasureType.RF_JAM,
+    )
+    components.engagements.approve(
+        record.engagement_id, operator="alice"
+    )
+    components.fleet.assign_task(
+        "interceptor_2",
+        TaskType.ENGAGE,
+        target_id=track.track_id,
+        countermeasure=CountermeasureType.RF_JAM,
+    )
+    drone = components.drones["interceptor_2"]
+
+    await controller.execute_task(
+        "interceptor_2", {track.track_id: track}
+    )
+
+    assert controller.guidance_phase["interceptor_2"] is (
+        GuidancePhase.MID_COURSE
+    )
+    assert track.engagement_state is not EngagementState.SUCCESS
+    assert drone.terminal_cue is None
+
+    track.x = 35.0
+    track.y = 0.0
+    track.z = 5.0
+
+    await controller.execute_task(
+        "interceptor_2", {track.track_id: track}
+    )
+
+    assert controller.guidance_phase["interceptor_2"] is (
+        GuidancePhase.MID_COURSE
+    )
+    assert track.engagement_state is EngagementState.SUCCESS
+    assert drone.terminal_cue is None
+    assert getattr(drone, "edge_controller", None) is None
 
 
 async def test_interceptor_holds_until_engagement_is_approved():
