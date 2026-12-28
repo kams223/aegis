@@ -67,7 +67,11 @@ multi-site registry mounts it as `bamako-range-01`.
 `configs/site-sim.json` mirrors the Bamako origin, terrain, geofences,
 onboard detector, and ROE while replacing the MAVLink fleet with
 `aegis_native` simulated vehicles. Select it in the console server to
-exercise the same range without a flight controller or PX4.
+exercise the same range without a flight controller or PX4. Both Bamako
+configs set `min_threat_for_engagement` to `0.30`, so
+`designation: zone` treats confirmed contacts inside the 800 m
+engagement ring as hostile and the sentinel investigates incoming
+contacts at the same threshold.
 
 ```bash
 python -m aegis.runtime --preflight --config configs/site.json

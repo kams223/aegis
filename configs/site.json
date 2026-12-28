@@ -851,7 +851,7 @@
     "engagement_zones_only": true,
     "altitude_ceiling_kinetic_m": 150.0,
     "auto_escalate_on_timeout": false,
-    "min_threat_for_engagement": 0.6,
+    "min_threat_for_engagement": 0.3,
     "allow_kinetic_autonomous": false
   },
   "degradation": {
