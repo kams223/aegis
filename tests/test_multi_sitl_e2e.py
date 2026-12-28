@@ -21,6 +21,8 @@ if str(ROOT) not in sys.path:
 from tools.sitl.e2e_verify import run_verification  # noqa: E402
 from tools.sitl import launch_multi_sitl  # noqa: E402
 
+BAMAKO_SWARM_CONFIG = ROOT / "configs" / "bamako-swarm.json"
+
 
 def test_sitl_full_config_matches_bridges_and_safety_bounds():
     from aegis.runtime.config import SystemConfig
@@ -131,6 +133,197 @@ def test_launcher_dry_run_lists_three_vehicles_and_roles(
     assert "runtime fleet interceptor_1: udp:127.0.0.1:14641" in output
 
 
+def test_launcher_dry_run_lists_bamako_five_vehicle_sim_px4(
+    tmp_path, capsys
+):
+    status = launch_multi_sitl.main(
+        [
+            "--dry-run",
+            "--sim-px4",
+            "--config",
+            str(BAMAKO_SWARM_CONFIG),
+            "--px4-dir",
+            str(tmp_path / "missing-px4"),
+        ]
+    )
+
+    assert status == 0
+    output = capsys.readouterr().out
+
+    assert "Aegis config:" in output
+    assert "ENU origin: 12.6392,-8.0029,340.0" in output
+    assert "MAVLink backend: sim_px4" in output
+    assert "PX4_SYS_AUTOSTART" not in output
+    assert output.count("sim_px4.py") == 8
+    assert output.count("--connect") == 8
+
+    for drone_id in (
+        "sentinel_1",
+        "sentinel_2",
+        "interceptor_1",
+        "interceptor_2",
+        "interceptor_3",
+        "hostile_1",
+        "hostile_2",
+        "hostile_3",
+    ):
+        assert f"[{drone_id}]" in output
+
+    assert "MAVLink fanout 14540 -> 14640" in output
+    assert "MAVLink fanout 14542 -> 14642/14645" in output
+    assert "MAVLink fanout 14543 -> 14643" in output
+    assert "MAVLink fanout 14544 -> 14644/14646" in output
+    assert "MAVLink fanout 14545 -> 14647/14648/14649" in output
+    assert "MAVLink fanout 14547 -> 14653/14654/14655" in output
+
+    for drone_id, port in (
+        ("sentinel_1", 14640),
+        ("sentinel_2", 14641),
+        ("interceptor_1", 14642),
+        ("interceptor_2", 14643),
+        ("interceptor_3", 14644),
+    ):
+        assert (
+            f"runtime fleet {drone_id}: udp:127.0.0.1:{port}"
+            in output
+        )
+
+    assert output.count("-m aegis.edge") == 2
+    assert "[aegis-edge-interceptor_1]" in output
+    assert "[aegis-edge-interceptor_3]" in output
+    assert "[aegis-edge-interceptor_2]" not in output
+    assert "--rate-hz 50 --nav-gain 4.5 --max-speed 45.0" in output
+    assert "--rate-hz 25 --nav-gain 4.2 --max-speed 42.0" in output
+
+    assert output.count("--origin 12.6392,-8.0029,340.0") >= 2
+    assert "--target 127.0.0.1:14600" in output
+
+
+def test_launcher_no_runtime_omits_aegis_runtime(tmp_path, capsys):
+    status = launch_multi_sitl.main(
+        [
+            "--dry-run",
+            "--sim-px4",
+            "--no-runtime",
+            "--config",
+            str(BAMAKO_SWARM_CONFIG),
+            "--px4-dir",
+            str(tmp_path / "missing-px4"),
+        ]
+    )
+
+    assert status == 0
+    output = capsys.readouterr().out
+
+    assert "Aegis runtime: disabled (--no-runtime)" in output
+    assert "[aegis-runtime]" not in output
+    assert "Aegis runtime duration" not in output
+    assert "Runtime config:" in output
+
+
+def test_launcher_num_hostiles_overrides_the_config_default(
+    tmp_path, capsys
+):
+    status = launch_multi_sitl.main(
+        [
+            "--dry-run",
+            "--sim-px4",
+            "--num-hostiles",
+            "1",
+            "--config",
+            str(BAMAKO_SWARM_CONFIG),
+            "--px4-dir",
+            str(tmp_path / "missing-px4"),
+        ]
+    )
+
+    assert status == 0
+    output = capsys.readouterr().out
+
+    assert "[hostile_1]" in output
+    assert "[hostile_2]" not in output
+    assert "MAVLink fanout 14545 -> 14647/14648/14649" in output
+    assert "MAVLink fanout 14546" not in output
+
+
+def test_bamako_plan_is_config_driven():
+    config = launch_multi_sitl._load_config(BAMAKO_SWARM_CONFIG)
+    plan = launch_multi_sitl._build_plan(config)
+
+    assert [vehicle.name for vehicle in plan.friendly] == [
+        "sentinel_1",
+        "sentinel_2",
+        "interceptor_1",
+        "interceptor_2",
+        "interceptor_3",
+    ]
+    assert [vehicle.name for vehicle in plan.hostiles] == [
+        "hostile_1",
+        "hostile_2",
+        "hostile_3",
+    ]
+    assert plan.max_simultaneous_engagements == 3
+    assert plan.edge_ports == {
+        "interceptor_1": 14645,
+        "interceptor_3": 14646,
+    }
+    assert plan.routes[14542] == (14642, 14645)
+    assert plan.routes[14543] == (14643,)
+    assert plan.routes[14544] == (14644, 14646)
+    assert [vehicle.port for vehicle in plan.hostiles] == [
+        14545,
+        14546,
+        14547,
+    ]
+    assert [vehicle.system_id for vehicle in plan.hostiles] == [
+        6,
+        7,
+        8,
+    ]
+
+
+def test_sim_px4_cli_accepts_fanout_connect_and_origin():
+    from tools.sitl import sim_px4
+
+    arguments = sim_px4.build_parser().parse_args(
+        [
+            "--system-id",
+            "3",
+            "--port",
+            "14542",
+            "--connect",
+            "--origin",
+            "12.6392,-8.0029,340.0",
+        ]
+    )
+
+    assert arguments.connect is True
+    assert arguments.origin == "12.6392,-8.0029,340.0"
+
+
+def test_origin_supports_alt_m_alias_and_bamako_sensor_ports():
+    config = launch_multi_sitl._load_config(BAMAKO_SWARM_CONFIG)
+
+    assert launch_multi_sitl._origin_argument(
+        {"origin": {"lat": 1.0, "lon": 2.0, "alt_m": 3.0}}
+    ) == "1.0,2.0,3.0"
+    assert launch_multi_sitl._origin_argument(config) == (
+        "12.6392,-8.0029,340.0"
+    )
+    assert launch_multi_sitl._radar_target(config) == (
+        "127.0.0.1:14600"
+    )
+
+    stereo = next(
+        sensor
+        for sensor in config["sensors"]
+        if sensor["adapter"] == "stereo_camera"
+    )
+
+    assert stereo["params"]["left"]["port"] == 14700
+    assert stereo["params"]["right"]["port"] == 14701
+
+
 def test_launcher_barrier_defaults():
     arguments = launch_multi_sitl.build_parser().parse_args([])
 
@@ -195,6 +388,42 @@ def test_fanout_runtime_config_rewrites_fleet_connections(tmp_path):
     assert original["sentinel_1"]["params"]["connection"] == (
         "udp:127.0.0.1:14540"
     )
+
+
+def test_fanout_runtime_config_rewrites_bamako_fleet(tmp_path):
+    config = launch_multi_sitl._load_config(BAMAKO_SWARM_CONFIG)
+    destination = tmp_path / "bamako-fanout.json"
+
+    launch_multi_sitl._write_fanout_runtime_config(
+        config,
+        destination,
+        detach_onboard_cameras=True,
+    )
+    document = json.loads(destination.read_text(encoding="utf-8"))
+    fleet = {
+        drone["drone_id"]: drone
+        for drone in document["fleet"]
+    }
+
+    assert all(
+        camera["source"] == "none"
+        for camera in document["onboard_cameras"].values()
+    )
+
+    expected = {
+        "sentinel_1": 14640,
+        "sentinel_2": 14641,
+        "interceptor_1": 14642,
+        "interceptor_2": 14643,
+        "interceptor_3": 14644,
+    }
+
+    for drone_id, port in expected.items():
+        assert fleet[drone_id]["params"]["connection"] == (
+            f"udp:127.0.0.1:{port}"
+        )
+
+    assert len(fleet) == 5
 
 
 def test_consumer_commands_use_dedicated_fanout_ports(tmp_path):

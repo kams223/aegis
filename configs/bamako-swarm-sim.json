@@ -149,13 +149,15 @@
         "climb_rate_mps": 25.0,
         "handoff_range_m": 100.0,
         "nav_gain": 4.5,
-        "max_speed_mps": 45.0
+        "max_speed_mps": 45.0,
+        "edge_rate_hz": 50.0
       },
       "speed_mps": 45.0,
       "climb_rate_mps": 25.0,
       "handoff_range_m": 100.0,
       "nav_gain": 4.5,
-      "max_speed_mps": 45.0
+      "max_speed_mps": 45.0,
+      "edge_rate_hz": 50.0
     },
     {
       "drone_id": "interceptor_2",
@@ -212,13 +214,15 @@
         "climb_rate_mps": 22.0,
         "handoff_range_m": 75.0,
         "nav_gain": 4.2,
-        "max_speed_mps": 42.0
+        "max_speed_mps": 42.0,
+        "edge_rate_hz": 25.0
       },
       "speed_mps": 42.0,
       "climb_rate_mps": 22.0,
       "handoff_range_m": 75.0,
       "nav_gain": 4.2,
-      "max_speed_mps": 42.0
+      "max_speed_mps": 42.0,
+      "edge_rate_hz": 25.0
     }
   ],
   "onboard_cameras": {

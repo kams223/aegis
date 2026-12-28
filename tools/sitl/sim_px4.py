@@ -5,7 +5,9 @@ responder: it binds one UDP port, accepts C2 and companion clients, emits
 PX4 heartbeats/position/attitude, applies position or velocity setpoints
 with simple kinematics, and honours arm, takeoff, mode, speed, RTL and
 terminal-cue commands.  It is deliberately small enough for CI while still
-exercising the real UDP/MAVLink stack.
+exercising the real UDP/MAVLink stack. ``--connect`` attaches it to the
+launcher fanout proxy, and ``--origin`` publishes GLOBAL_POSITION_INT in
+the configured WGS84 frame.
 """
 
 from __future__ import annotations
@@ -30,6 +32,12 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     _mavutil = None
 
+from aegis.core.coordinates import (  # noqa: E402
+    EnuOrigin,
+    EnuPosition,
+    GeoPosition,
+    enu_to_geo,
+)
 from aegis.fleet.adapters.mavlink import (  # noqa: E402
     MAV_CMD_COMPONENT_ARM_DISARM,
     MAV_CMD_DO_CHANGE_SPEED,
@@ -97,6 +105,8 @@ class SimulatedPx4Endpoint:
         max_speed_mps: float = 30.0,
         telemetry_rate_hz: float = 20.0,
         status_file: Path | None = None,
+        connect: bool = False,
+        origin: tuple[float, float, float] | None = None,
     ) -> None:
         if _mavutil is None:
             raise ImportError(
@@ -109,9 +119,29 @@ class SimulatedPx4Endpoint:
         self.max_speed_mps = float(max_speed_mps)
         self.telemetry_rate_hz = float(telemetry_rate_hz)
         self.status_file = Path(status_file) if status_file else None
+        self.connect = bool(connect)
+        self._origin = (
+            None
+            if origin is None
+            else EnuOrigin(
+                GeoPosition(
+                    lat=float(origin[0]),
+                    lon=float(origin[1]),
+                    alt=float(origin[2]),
+                )
+            )
+        )
 
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._socket.bind((host, self.port))
+
+        if self.connect:
+            # The launcher's fanout proxy owns the PX4-facing port.
+            # Connect to it from an ephemeral port instead of competing
+            # for the public UDP bind.
+            self._socket.bind((host, 0))
+        else:
+            self._socket.bind((host, self.port))
+
         self._socket.setblocking(False)
 
         initial_ned = enu_to_ned(*initial_enu)
@@ -128,6 +158,11 @@ class SimulatedPx4Endpoint:
         self._max_vertical_setpoint = 0.0
 
         self._clients: dict[tuple[str, int], float] = {}
+        if self.connect:
+            # The fanout proxy is the one peer in connected mode. It
+            # forwards every consumer's traffic to this endpoint and
+            # broadcasts our telemetry back to those consumers.
+            self._clients[(host, self.port)] = time.monotonic()
         self._parsers: dict[tuple[str, int], Any] = {}
         self._encoder_writer = _Writer()
         self._encoder = _mavutil.mavlink.MAVLink(
@@ -655,14 +690,28 @@ class SimulatedPx4Endpoint:
 
     def _encode_global_position(self) -> bytes:
         with self._lock:
-            _, _, down = self._position_ned
+            east, north, up = ned_to_enu(*self._position_ned)
 
-        altitude_mm = int(round(max(0.0, -down) * 1000.0))
+        if self._origin is not None:
+            geo = enu_to_geo(
+                EnuPosition(east=east, north=north, up=up),
+                self._origin,
+            )
+            lat_int = int(round(geo.lat * 1e7))
+            lon_int = int(round(geo.lon * 1e7))
+            altitude_mm = int(round(geo.alt * 1000.0))
+        else:
+            # Backward-compatible unspecified origin: local-only tests
+            # still get zero lat/lon but valid relative altitude.
+            lat_int = 0
+            lon_int = 0
+            altitude_mm = int(round(max(0.0, up) * 1000.0))
+
         return self._encode(
             "global_position_int_send",
             0,
-            0,
-            0,
+            lat_int,
+            lon_int,
             altitude_mm,
             altitude_mm,
             0,
@@ -723,6 +772,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--status-file", type=Path, default=None)
     parser.add_argument("--ready-file", type=Path, default=None)
     parser.add_argument(
+        "--connect",
+        action="store_true",
+        help=(
+            "connect to the launcher fanout proxy on --port using an "
+            "ephemeral local port instead of binding --port"
+        ),
+    )
+    parser.add_argument(
+        "--origin",
+        default=None,
+        metavar="LAT,LON,ALT",
+        help=(
+            "WGS84 origin for GLOBAL_POSITION_INT; omit for a "
+            "local-frame-only endpoint"
+        ),
+    )
+    parser.add_argument(
         "--duration",
         type=float,
         default=None,
@@ -733,6 +799,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
+
+    origin: tuple[float, float, float] | None = None
+    if arguments.origin:
+        try:
+            values = tuple(
+                float(part)
+                for part in arguments.origin.split(",")
+            )
+        except ValueError:
+            values = ()
+
+        if len(values) != 3:
+            print(
+                "--origin must be LAT,LON,ALT",
+                file=sys.stderr,
+            )
+            return 2
+        origin = (values[0], values[1], values[2])
 
     try:
         endpoint = SimulatedPx4Endpoint(
@@ -746,6 +830,8 @@ def main(argv: list[str] | None = None) -> int:
             max_speed_mps=arguments.max_speed,
             telemetry_rate_hz=arguments.telemetry_hz,
             status_file=arguments.status_file,
+            connect=arguments.connect,
+            origin=origin,
         )
     except Exception as error:  # noqa: BLE001 - CLI explains failure
         print(f"sim_px4: {error}", file=sys.stderr)

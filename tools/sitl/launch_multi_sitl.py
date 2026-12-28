@@ -1,15 +1,16 @@
-"""Launch a multi-vehicle PX4/Gazebo SITL run for Aegis.
+"""Launch a config-driven multi-vehicle PX4/Gazebo or sim_px4 SITL run.
 
     python tools/sitl/launch_multi_sitl.py --px4-dir ~/PX4-Autopilot --headless
+    python tools/sitl/launch_multi_sitl.py --sim-px4 \
+        --config configs/bamako-swarm.json
 
-Three PX4 instances are started on MAVLink UDP ports 14540/14541/14542:
-``sentinel_1``, ``interceptor_1`` (plus the ``aegis.edge`` companion
-daemon), and ``hostile_1``.  After the heartbeat readiness check a
-bidirectional UDP fanout proxy owns those PX4-facing ports and gives
-every consumer its own local port.  The sensor bridges and the hostile
-flight driver run alongside the C2 runtime.  Every child is started in
-its own POSIX session so the final cleanup also takes down Gazebo
-processes that PX4 spawned.
+The fleet, origin, sensor-bridge ports, edge daemon count, and hostile
+count are derived from ``--config`` (default: ``configs/sitl-full.json``).
+After the heartbeat readiness check a bidirectional UDP fanout proxy owns
+the PX4-facing ports and gives every consumer its own local port. The
+sensor bridges, hostile flight driver, companion daemons, and optional C2
+runtime run alongside the fleet. Every child starts in its own POSIX
+session so cleanup also reaches Gazebo children.
 """
 
 from __future__ import annotations
@@ -49,16 +50,84 @@ class Vehicle:
     instance: int
     port: int
     pose: str
+    role: str = ""
+    adapter: str = "mavlink"
+    target_system: int | None = None
+    connection: str = ""
+    max_speed_mps: float | None = None
+    handoff_range_m: float | None = None
+    nav_gain: float | None = None
+    edge_rate_hz: float | None = None
+    is_hostile: bool = False
 
     @property
     def system_id(self) -> int:
+        if self.target_system is not None:
+            return int(self.target_system)
+
         return self.instance + 1
 
 
+@dataclass(frozen=True)
+class SitlPlan:
+    """One fleet/routing plan derived from the Aegis configuration."""
+
+    friendly: tuple[Vehicle, ...]
+    hostiles: tuple[Vehicle, ...]
+    runtime_ports: dict[str, int]
+    edge_ports: dict[str, int]
+    hostile_ports: dict[str, tuple[int, int, int]]
+    routes: dict[int, tuple[int, ...]]
+    max_simultaneous_engagements: int = 1
+
+    @property
+    def vehicles(self) -> tuple[Vehicle, ...]:
+        return self.friendly + self.hostiles
+
+    @property
+    def runtime_connections(self) -> dict[str, str]:
+        return {
+            drone_id: f"udp:127.0.0.1:{port}"
+            for drone_id, port in self.runtime_ports.items()
+        }
+
+    @property
+    def edge_connections(self) -> dict[str, str]:
+        return {
+            drone_id: f"udp:127.0.0.1:{port}"
+            for drone_id, port in self.edge_ports.items()
+        }
+
+
 VEHICLES = (
-    Vehicle("sentinel_1", 0, 14540, "0,0,0"),
-    Vehicle("interceptor_1", 1, 14541, "15,0,0"),
-    Vehicle("hostile_1", 2, 14542, "30,0,0"),
+    Vehicle(
+        "sentinel_1",
+        0,
+        14540,
+        "0,0,0",
+        role="sentinel",
+        target_system=1,
+        connection="udp:127.0.0.1:14540",
+    ),
+    Vehicle(
+        "interceptor_1",
+        1,
+        14541,
+        "15,0,0",
+        role="interceptor",
+        target_system=2,
+        connection="udp:127.0.0.1:14541",
+    ),
+    Vehicle(
+        "hostile_1",
+        2,
+        14542,
+        "30,0,0",
+        role="hostile",
+        target_system=3,
+        connection="udp:127.0.0.1:14542",
+        is_hostile=True,
+    ),
 )
 
 # Consumer-facing local ports. Each consumer binds exactly one of these
@@ -70,6 +139,17 @@ INTERCEPTOR_EDGE_PORT = 14642
 HOSTILE_FLY_PORT = 14643
 HOSTILE_RADAR_PORT = 14644
 HOSTILE_CAMERA_PORT = 14645
+RUNTIME_PORT_BASE = SENTINEL_RUNTIME_PORT
+
+DEFAULT_EDGE_RATE_HZ = 50.0
+DEFAULT_EDGE_NAV_GAIN = 4.0
+DEFAULT_EDGE_SPEED_MPS = 25.0
+# Compatibility fallback for legacy configs that do not carry an
+# explicit per-vehicle edge_rate_hz value.
+EDGE_RATE_OVERRIDES = {
+    "interceptor_1": 50.0,
+    "interceptor_3": 25.0,
+}
 
 FANOUT_ROUTES: dict[int, tuple[int, ...]] = {
     14540: (SENTINEL_RUNTIME_PORT,),
@@ -108,9 +188,302 @@ def _load_config(config_path: Path) -> dict:
     return json.loads(config_path.read_text(encoding="utf-8"))
 
 
-def _intrinsics_argument(config: dict) -> str:
+def _drone_value(drone: Mapping[str, Any], *keys: str) -> Any:
+    params = drone.get("params")
+    if not isinstance(params, Mapping):
+        params = {}
+
+    for key in keys:
+        value = drone.get(key)
+        if value is not None:
+            return value
+
+    for key in keys:
+        value = params.get(key)
+        if value is not None:
+            return value
+
+    return None
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+
+    return float(value)
+
+
+def _connection_port(connection: Any) -> int:
+    text = str(connection or "").strip()
+    if not text.lower().startswith(("udp:", "udpin:", "udpout:")):
+        raise ValueError(
+            "fleet params.connection must be a UDP endpoint, "
+            f"got {text!r}"
+        )
+
+    try:
+        return int(text.rsplit(":", 1)[1])
+    except (IndexError, ValueError) as error:
+        raise ValueError(
+            f"fleet params.connection has no UDP port: {text!r}"
+        ) from error
+
+
+def _number_text(value: Any, default: float = 0.0) -> str:
+    return f"{float(default if value is None else value):g}"
+
+
+def _pose_text(home: Any) -> str:
+    if not isinstance(home, Sequence) or len(home) != 3:
+        raise ValueError(
+            f"vehicle home must be [x, y, z], got {home!r}"
+        )
+
+    return ",".join(_number_text(value) for value in home)
+
+
+def _max_simultaneous_engagements(config: Mapping[str, Any]) -> int:
+    engagement = config.get("engagement")
+    if not isinstance(engagement, Mapping):
+        return 1
+
+    try:
+        return int(engagement.get("max_simultaneous_engagements", 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _hostile_count(
+    config: Mapping[str, Any], requested: int | None
+) -> int:
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--num-hostiles must be at least 1")
+        return int(requested)
+
+    if _max_simultaneous_engagements(config) >= 3:
+        return 3
+
+    return 1
+
+
+def _default_plan() -> SitlPlan:
+    friendly = tuple(
+        vehicle for vehicle in VEHICLES if not vehicle.is_hostile
+    )
+    hostiles = tuple(
+        vehicle for vehicle in VEHICLES if vehicle.is_hostile
+    )
+
+    return SitlPlan(
+        friendly=friendly,
+        hostiles=hostiles,
+        runtime_ports={
+            "sentinel_1": SENTINEL_RUNTIME_PORT,
+            "interceptor_1": INTERCEPTOR_RUNTIME_PORT,
+        },
+        edge_ports={"interceptor_1": INTERCEPTOR_EDGE_PORT},
+        hostile_ports={
+            "hostile_1": (
+                HOSTILE_FLY_PORT,
+                HOSTILE_RADAR_PORT,
+                HOSTILE_CAMERA_PORT,
+            )
+        },
+        routes=dict(FANOUT_ROUTES),
+        max_simultaneous_engagements=2,
+    )
+
+
+def _build_plan(
+    config: Mapping[str, Any],
+    *,
+    num_hostiles: int | None = None,
+) -> SitlPlan:
+    """Derive friendly vehicles, hostiles, consumers, and ports."""
+
+    entries = [
+        entry
+        for entry in config.get("fleet", [])
+        if isinstance(entry, Mapping)
+    ]
+
+    if not entries:
+        return _default_plan()
+
+    controllers = config.get("controllers")
+    if not isinstance(controllers, Mapping):
+        controllers = {}
+
+    global_speed = _optional_float(
+        controllers.get("interceptor_speed_mps")
+    )
+    global_handoff = _optional_float(
+        controllers.get("handoff_range_m")
+    )
+
+    friendly: list[Vehicle] = []
+    for index, entry in enumerate(entries):
+        drone_id = entry.get("drone_id")
+        if not drone_id:
+            raise ValueError(
+                f"fleet entry {index} is missing drone_id"
+            )
+
+        adapter = str(entry.get("adapter", "mavlink")).lower()
+        if adapter != "mavlink":
+            raise ValueError(
+                f"{drone_id}: SITL launcher requires adapter "
+                f"'mavlink', got {adapter!r}"
+            )
+
+        role = str(entry.get("role", "")).lower()
+        connection = _drone_value(entry, "connection")
+        port = _connection_port(connection)
+        target_system = _optional_float(
+            _drone_value(entry, "target_system")
+        )
+        home = entry.get("home", [0.0, 0.0, 0.0])
+
+        max_speed = _optional_float(
+            _drone_value(entry, "max_speed_mps", "speed_mps")
+        )
+        handoff = _optional_float(
+            _drone_value(entry, "handoff_range_m")
+        )
+        nav_gain = _optional_float(
+            _drone_value(entry, "nav_gain")
+        )
+
+        if role == "interceptor":
+            if max_speed is None:
+                max_speed = global_speed
+            if handoff is None:
+                handoff = global_handoff
+
+        edge_rate = _optional_float(
+            _drone_value(entry, "edge_rate_hz", "pn_rate_hz")
+        )
+        if (
+            edge_rate is None
+            and role == "interceptor"
+            and handoff is not None
+            and handoff > 0.0
+        ):
+            edge_rate = EDGE_RATE_OVERRIDES.get(
+                str(drone_id), DEFAULT_EDGE_RATE_HZ
+            )
+
+        friendly.append(
+            Vehicle(
+                name=str(drone_id),
+                instance=index,
+                port=port,
+                pose=_pose_text(home),
+                role=role,
+                adapter=adapter,
+                target_system=(
+                    None
+                    if target_system is None
+                    else int(target_system)
+                ),
+                connection=str(connection),
+                max_speed_mps=max_speed,
+                handoff_range_m=handoff,
+                nav_gain=nav_gain,
+                edge_rate_hz=edge_rate,
+            )
+        )
+
+    edges = [
+        vehicle
+        for vehicle in friendly
+        if vehicle.role == "interceptor"
+        and vehicle.handoff_range_m is not None
+        and vehicle.handoff_range_m > 0.0
+    ]
+
+    runtime_ports = {
+        vehicle.name: RUNTIME_PORT_BASE + index
+        for index, vehicle in enumerate(friendly)
+    }
+    edge_ports = {
+        vehicle.name: RUNTIME_PORT_BASE + len(friendly) + index
+        for index, vehicle in enumerate(edges)
+    }
+
+    last_friendly_port = max(
+        (vehicle.port for vehicle in friendly), default=14540
+    )
+    last_friendly_system = max(
+        (vehicle.system_id for vehicle in friendly), default=0
+    )
+    last_friendly_x = max(
+        (float(vehicle.pose.split(",", 1)[0]) for vehicle in friendly),
+        default=15.0,
+    )
+
+    hostiles: list[Vehicle] = []
+    for index in range(
+        _hostile_count(config, num_hostiles)
+    ):
+        port = last_friendly_port + 1 + index
+        hostile_x = last_friendly_x + 15.0 * (index + 1)
+        hostiles.append(
+            Vehicle(
+                name=f"hostile_{index + 1}",
+                instance=len(friendly) + index,
+                port=port,
+                pose=f"{hostile_x:g},0,0",
+                role="hostile",
+                adapter="mavlink",
+                target_system=last_friendly_system + 1 + index,
+                connection=f"udp:127.0.0.1:{port}",
+                max_speed_mps=30.0,
+                is_hostile=True,
+            )
+        )
+
+    hostile_ports: dict[str, tuple[int, int, int]] = {}
+    first_hostile_port = (
+        RUNTIME_PORT_BASE + len(friendly) + len(edges)
+    )
+    for index, vehicle in enumerate(hostiles):
+        base = first_hostile_port + index * 3
+        hostile_ports[vehicle.name] = (
+            base,
+            base + 1,
+            base + 2,
+        )
+
+    routes: dict[int, tuple[int, ...]] = {}
+    for vehicle in friendly:
+        clients = [runtime_ports[vehicle.name]]
+        if vehicle.name in edge_ports:
+            clients.append(edge_ports[vehicle.name])
+        routes[vehicle.port] = tuple(clients)
+
+    for vehicle in hostiles:
+        routes[vehicle.port] = hostile_ports[vehicle.name]
+
+    return SitlPlan(
+        friendly=tuple(friendly),
+        hostiles=tuple(hostiles),
+        runtime_ports=runtime_ports,
+        edge_ports=edge_ports,
+        hostile_ports=hostile_ports,
+        routes=routes,
+        max_simultaneous_engagements=(
+            _max_simultaneous_engagements(config)
+        ),
+    )
+
+
+def _intrinsics_argument(
+    config: dict, drone_id: str = "interceptor_1"
+) -> str:
     cameras = config.get("onboard_cameras", {})
-    entry = cameras.get("interceptor_1", {}) if cameras else {}
+    entry = cameras.get(drone_id, {}) if cameras else {}
     intrinsics = entry.get("intrinsics", {}) if isinstance(entry, dict) else {}
 
     if not intrinsics:
@@ -126,10 +499,52 @@ def _intrinsics_argument(config: dict) -> str:
 
 def _origin_argument(config: dict) -> str:
     origin = config.get("origin", {})
+    altitude = origin.get("alt_m", origin.get("alt", 0.0))
+
     return ",".join(
-        str(origin.get(key, default))
-        for key, default in (("lat", 0.0), ("lon", 0.0), ("alt", 0.0))
-    )
+        str(float(origin.get(key, default)))
+        for key, default in (
+            ("lat", 0.0),
+            ("lon", 0.0),
+        )
+    ) + f",{float(altitude)}"
+
+
+def _radar_sensor(config: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    for sensor in config.get("sensors", []):
+        if not isinstance(sensor, Mapping):
+            continue
+
+        adapter = str(sensor.get("adapter", "")).lower()
+        sensor_type = str(sensor.get("sensor_type", "")).lower()
+        if sensor_type == "radar" or "radar" in adapter:
+            return sensor
+
+    return None
+
+
+def _radar_target(config: Mapping[str, Any]) -> str:
+    sensor = _radar_sensor(config)
+    params = sensor.get("params", {}) if sensor else {}
+    if isinstance(params, Mapping) and params.get("port") is not None:
+        return (
+            f"{params.get('host', '127.0.0.1')}:"
+            f"{int(params['port'])}"
+        )
+
+    return "127.0.0.1:14600"
+
+
+def _radar_position(config: Mapping[str, Any]) -> str:
+    sensor = _radar_sensor(config)
+    if sensor is not None:
+        position = sensor.get("position")
+        if isinstance(position, Sequence) and len(position) == 3:
+            return ",".join(
+                _number_text(value) for value in position
+            )
+
+    return "0,0,10"
 
 
 def _interceptor_target_system(config: dict) -> int:
@@ -139,7 +554,12 @@ def _interceptor_target_system(config: dict) -> int:
     return 2
 
 
-def _fanout_runtime_connections() -> dict[str, str]:
+def _fanout_runtime_connections(
+    plan: SitlPlan | None = None,
+) -> dict[str, str]:
+    if plan is not None:
+        return plan.runtime_connections
+
     return {
         "sentinel_1": f"udp:127.0.0.1:{SENTINEL_RUNTIME_PORT}",
         "interceptor_1": f"udp:127.0.0.1:{INTERCEPTOR_RUNTIME_PORT}",
@@ -149,11 +569,24 @@ def _fanout_runtime_connections() -> dict[str, str]:
 def _write_fanout_runtime_config(
     config: dict,
     destination: Path | None = None,
+    *,
+    plan: SitlPlan | None = None,
+    detach_onboard_cameras: bool = False,
 ) -> Path:
     """Write a runtime config whose fleet uses the proxy's local ports."""
 
     document = copy.deepcopy(config)
-    connections = _fanout_runtime_connections()
+    connections = _fanout_runtime_connections(plan or _build_plan(config))
+
+    if detach_onboard_cameras:
+        cameras = document.get("onboard_cameras")
+        if isinstance(cameras, dict):
+            # The companion daemon owns the vehicle's camera device.
+            # C2 keeps the calibration metadata but must not race the
+            # edge process for a local UVC/CSI handle during SITL.
+            for camera in cameras.values():
+                if isinstance(camera, dict):
+                    camera["source"] = "none"
 
     for drone in document.get("fleet", []):
         if not isinstance(drone, dict):
@@ -258,12 +691,15 @@ def _open_heartbeat_listener(port: int) -> Any:
     )
 
 
-def _send_px4_parameters(connections: Mapping[int, Any]) -> None:
+def _send_px4_parameters(
+    connections: Mapping[int, Any],
+    vehicles: Sequence[Vehicle] | None = None,
+) -> None:
     """Send the WSL2-safe PX4 SITL timeouts over the ready listeners."""
 
     sent = 0
 
-    for vehicle in VEHICLES:
+    for vehicle in vehicles or VEHICLES:
         connection = connections.get(vehicle.port)
         mav = getattr(connection, "mav", None)
         param_set_send = getattr(mav, "param_set_send", None)
@@ -309,6 +745,7 @@ def _wait_for_heartbeats(
     process_check: Callable[[], str | None] | None = None,
     poll_interval_s: float = 0.05,
     listener_factory: Callable[[int], Any] | None = None,
+    vehicles: Sequence[Vehicle] | None = None,
 ) -> list[int]:
     """Wait for one MAVLink HEARTBEAT from every PX4 UDP endpoint.
 
@@ -383,7 +820,7 @@ def _wait_for_heartbeats(
                     min(poll_interval_s, max(0.0, deadline - now))
                 )
 
-        _send_px4_parameters(connections)
+        _send_px4_parameters(connections, vehicles=vehicles)
         print(
             f"[launcher] all {len(port_list)} PX4 MAVLink endpoints "
             "reported ready",
@@ -556,7 +993,11 @@ def _validate_environment(
     px4_dir: Path,
     px4_bin: Path,
     dry_run: bool,
+    sim_px4: bool = False,
 ) -> tuple[bool, list[str]]:
+    if sim_px4:
+        return True, []
+
     problems: list[str] = []
 
     if not px4_dir.is_dir():
@@ -582,15 +1023,59 @@ def _validate_environment(
     return (not problems), problems
 
 
+def _sim_px4_command(
+    vehicle: Vehicle, *, origin: str | None = None
+) -> list[str]:
+    x, y, z = vehicle.pose.split(",")
+
+    command = [
+        sys.executable,
+        str(ROOT / "tools" / "sitl" / "sim_px4.py"),
+        "--system-id",
+        str(vehicle.system_id),
+        "--port",
+        str(vehicle.port),
+        "--initial-x",
+        x,
+        "--initial-y",
+        y,
+        "--initial-z",
+        z,
+        "--max-speed",
+        str(
+            float(
+                vehicle.max_speed_mps
+                if vehicle.max_speed_mps is not None
+                else 30.0
+            )
+        ),
+    ]
+    if origin is not None:
+        command.extend(["--origin", origin])
+
+    command.append("--connect")
+    return command
+
+
 def _build_commands(
     arguments: argparse.Namespace,
     config: dict,
     px4_bin: Path,
     *,
     runtime_config_path: Path | None = None,
+    plan: SitlPlan | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, str]]]:
+    plan = plan or _build_plan(
+        config,
+        num_hostiles=getattr(arguments, "num_hostiles", None),
+    )
+    sim_px4 = bool(getattr(arguments, "sim_px4", False))
+    no_runtime = bool(getattr(arguments, "no_runtime", False))
+
+    base_environment = _python_environment()
     environment = _python_environment()
     environment["AEGIS_MAVLINK_UDP_LISTEN"] = "1"
+
     python = sys.executable
     config_path = arguments.config
     runtime_config = (
@@ -599,12 +1084,18 @@ def _build_commands(
         or config_path
     )
     origin = _origin_argument(config)
-    intrinsics = _intrinsics_argument(config)
 
     commands: dict[str, list[str]] = {}
     environments: dict[str, dict[str, str]] = {}
 
-    for vehicle in VEHICLES:
+    for vehicle in plan.vehicles:
+        if sim_px4:
+            commands[vehicle.name] = _sim_px4_command(
+                vehicle, origin=origin
+            )
+            environments[vehicle.name] = base_environment
+            continue
+
         command = [
             str(px4_bin),
             "-i",
@@ -621,11 +1112,24 @@ def _build_commands(
             standalone=vehicle.instance != 0,
         )
 
+    fly_endpoints = [
+        f"udp:127.0.0.1:{plan.hostile_ports[vehicle.name][0]}"
+        for vehicle in plan.hostiles
+    ]
+    radar_endpoints = [
+        f"udp:127.0.0.1:{plan.hostile_ports[vehicle.name][1]}"
+        for vehicle in plan.hostiles
+    ]
+    camera_endpoints = [
+        f"udp:127.0.0.1:{plan.hostile_ports[vehicle.name][2]}"
+        for vehicle in plan.hostiles
+    ]
+
     commands["camera-bridge"] = [
         python,
         str(ROOT / "tools" / "demo" / "camera_bridge.py"),
         "--hostiles",
-        f"udp:127.0.0.1:{HOSTILE_CAMERA_PORT}",
+        *camera_endpoints,
         "--config",
         str(config_path),
         "--origin",
@@ -644,15 +1148,17 @@ def _build_commands(
             python,
             str(ROOT / "tools" / "demo" / "radar_bridge.py"),
             "--hostiles",
-            f"udp:127.0.0.1:{HOSTILE_RADAR_PORT}",
+            *radar_endpoints,
             "--target",
-            "127.0.0.1:14600",
+            _radar_target(config),
             "--origin",
             origin,
+            "--radar",
+            _radar_position(config),
             "--rate",
             "20",
             "--labels",
-            "hostile_1",
+            *(vehicle.name for vehicle in plan.hostiles),
         ]
         environments["radar-bridge"] = environment
 
@@ -660,7 +1166,7 @@ def _build_commands(
         python,
         str(ROOT / "tools" / "demo" / "fly_hostiles.py"),
         "--vehicles",
-        f"udp:127.0.0.1:{HOSTILE_FLY_PORT}",
+        *fly_endpoints,
         "--altitude",
         "40",
         "--range",
@@ -670,43 +1176,60 @@ def _build_commands(
     ]
     environments["fly-hostiles"] = environment
 
-    commands["aegis-edge"] = [
-        python,
-        "-m",
-        "aegis.edge",
-        "--mavlink",
-        f"udp:127.0.0.1:{INTERCEPTOR_EDGE_PORT}",
-        "--target-system",
-        str(_interceptor_target_system(config)),
-        "--camera",
-        arguments.edge_camera,
-        "--intrinsics",
-        intrinsics,
-        "--rate-hz",
-        "50",
-        "--nav-gain",
-        "4",
-        "--max-speed",
-        "25",
-    ]
-    environments["aegis-edge"] = environment
+    edge_count = len(plan.edge_ports)
+    for vehicle in plan.friendly:
+        if vehicle.name not in plan.edge_ports:
+            continue
 
-    commands["aegis-runtime"] = [
-        python,
-        "-m",
-        "aegis.runtime",
-        "--config",
-        str(runtime_config),
-        "--scenario",
-        "live",
-        "--operator",
-        "approve",
-        "--designate",
-        "none",
-        "--duration",
-        str(arguments.duration),
-    ]
-    environments["aegis-runtime"] = environment
+        edge_name = (
+            "aegis-edge"
+            if edge_count == 1
+            else f"aegis-edge-{vehicle.name}"
+        )
+        commands[edge_name] = [
+            python,
+            "-m",
+            "aegis.edge",
+            "--mavlink",
+            plan.edge_connections[vehicle.name],
+            "--target-system",
+            str(vehicle.system_id),
+            "--camera",
+            arguments.edge_camera,
+            "--intrinsics",
+            _intrinsics_argument(config, vehicle.name),
+            "--rate-hz",
+            _number_text(vehicle.edge_rate_hz, DEFAULT_EDGE_RATE_HZ),
+            "--nav-gain",
+            _number_text(vehicle.nav_gain, DEFAULT_EDGE_NAV_GAIN),
+            "--max-speed",
+            str(
+                float(
+                    vehicle.max_speed_mps
+                    if vehicle.max_speed_mps is not None
+                    else DEFAULT_EDGE_SPEED_MPS
+                )
+            ),
+        ]
+        environments[edge_name] = environment
+
+    if not no_runtime:
+        commands["aegis-runtime"] = [
+            python,
+            "-m",
+            "aegis.runtime",
+            "--config",
+            str(runtime_config),
+            "--scenario",
+            "live",
+            "--operator",
+            "approve",
+            "--designate",
+            "none",
+            "--duration",
+            str(arguments.duration),
+        ]
+        environments["aegis-runtime"] = environment
 
     return commands, environments
 
@@ -776,26 +1299,46 @@ def _print_plan(
     gz_boot_delay: float | None = None,
     heartbeat_timeout: float | None = None,
     duration: float | None = None,
+    plan: SitlPlan | None = None,
+    sim_px4: bool = False,
+    config_path: Path | None = None,
+    origin: str | None = None,
+    no_runtime: bool = False,
+    runtime_config_path: Path | None = None,
 ) -> None:
+    plan = plan or _default_plan()
     print("Aegis multi-vehicle SITL plan")
-    if gz_boot_delay is not None:
-        print(f"  Gazebo stagger delay: {gz_boot_delay:g}s")
+    if config_path is not None:
+        print(f"  Aegis config: {config_path}")
+    if origin is not None:
+        print(f"  ENU origin: {origin}")
+    if sim_px4:
+        print("  MAVLink backend: sim_px4 (lightweight endpoints)")
+    else:
+        if gz_boot_delay is not None:
+            print(f"  Gazebo stagger delay: {gz_boot_delay:g}s")
     if heartbeat_timeout is not None:
         print(
             f"  MAVLink heartbeat timeout: {heartbeat_timeout:g}s"
         )
-    if duration is not None:
+    if duration is not None and not no_runtime:
         print(f"  Aegis runtime duration: {duration:g}s")
-    for upstream, clients in FANOUT_ROUTES.items():
+    if no_runtime:
+        print("  Aegis runtime: disabled (--no-runtime)")
+    if runtime_config_path is not None:
+        print(f"  Runtime config: {runtime_config_path}")
+    for upstream, clients in plan.routes.items():
         print(
             f"  MAVLink fanout {upstream} -> "
             + "/".join(str(port) for port in clients)
         )
-    for drone_id, connection in _fanout_runtime_connections().items():
+    for drone_id, connection in plan.runtime_connections.items():
         print(f"  runtime fleet {drone_id}: {connection}")
     for name, command in commands.items():
         print(f"[{name}] {' '.join(command)}")
-        if name in {vehicle.name for vehicle in VEHICLES}:
+        if not sim_px4 and name in {
+            vehicle.name for vehicle in plan.vehicles
+        }:
             environment = environments[name]
             print(
                 "  "
@@ -807,10 +1350,15 @@ def _print_plan(
                 f"HEADLESS={environment.get('HEADLESS', '0')}"
             )
 
-    for vehicle in VEHICLES:
+    for vehicle in plan.vehicles:
+        backend = (
+            "sim_px4 endpoint"
+            if sim_px4
+            else f"PX4 instance {vehicle.instance}"
+        )
         print(
             f"  {vehicle.name}: MAVLink UDP {vehicle.port} "
-            f"(PX4 instance {vehicle.instance}, pose {vehicle.pose})"
+            f"({backend}, pose {vehicle.pose})"
         )
 
 
@@ -818,8 +1366,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tools/sitl/launch_multi_sitl.py",
         description=(
-            "Launch three PX4/Gazebo vehicles, sensor bridges, the "
-            "interceptor companion daemon, hostile flight, and Aegis C2."
+            "Launch a config-driven PX4/Gazebo or lightweight sim_px4 "
+            "fleet, sensor bridges, interceptor companion daemons, "
+            "hostile flight, and optionally Aegis C2."
         ),
     )
     parser.add_argument(
@@ -854,8 +1403,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=45.0,
         metavar="SECONDS",
         help=(
-            "maximum wait for a MAVLink HEARTBEAT from all three PX4 "
-            "UDP endpoints before launching bridges/runtime "
+            "maximum wait for a MAVLink HEARTBEAT from all configured "
+            "PX4/sim_px4 UDP endpoints before launching bridges/runtime "
             "(default: %(default)s)"
         ),
     )
@@ -873,6 +1422,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--camera-only",
         action="store_true",
         help="launch camera_bridge.py only (skip radar_bridge.py)",
+    )
+    parser.add_argument(
+        "--sim-px4",
+        action="store_true",
+        help=(
+            "spawn lightweight tools/sitl/sim_px4.py MAVLink endpoints "
+            "instead of PX4/Gazebo processes"
+        ),
+    )
+    parser.add_argument(
+        "--no-runtime",
+        action="store_true",
+        help=(
+            "launch fleets, bridges, and edge daemons only; omit "
+            "aegis.runtime so an external console session can drive it"
+        ),
+    )
+    parser.add_argument(
+        "--num-hostiles",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "number of hostile intruders (default: 3 when the config "
+            "allows at least 3 simultaneous engagements, otherwise 1)"
+        ),
     )
     parser.add_argument(
         "--config",
@@ -934,6 +1509,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"configuration error: {error}", file=sys.stderr)
         return 2
 
+    try:
+        plan = _build_plan(
+            config, num_hostiles=arguments.num_hostiles
+        )
+    except ValueError as error:
+        print(f"configuration error: {error}", file=sys.stderr)
+        return 2
+
     px4_bin = Path(
         os.environ.get(
             "PX4_BIN",
@@ -948,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
         px4_dir=arguments.px4_dir,
         px4_bin=px4_bin,
         dry_run=arguments.dry_run,
+        sim_px4=arguments.sim_px4,
     )
 
     if not valid and not arguments.dry_run:
@@ -955,11 +1539,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {problem}", file=sys.stderr)
         return 2
 
-    runtime_config_path = _write_fanout_runtime_config(config)
+    runtime_config_path = _write_fanout_runtime_config(
+        config,
+        plan=plan,
+        detach_onboard_cameras=True,
+    )
     arguments.runtime_config_path = runtime_config_path
     try:
         commands, environments = _build_commands(
-            arguments, config, px4_bin
+            arguments, config, px4_bin, plan=plan
         )
     except Exception:
         runtime_config_path.unlink(missing_ok=True)
@@ -973,6 +1561,12 @@ def main(argv: list[str] | None = None) -> int:
                 gz_boot_delay=arguments.gz_boot_delay,
                 heartbeat_timeout=arguments.heartbeat_timeout,
                 duration=arguments.duration,
+                plan=plan,
+                sim_px4=arguments.sim_px4,
+                config_path=arguments.config,
+                origin=_origin_argument(config),
+                no_runtime=arguments.no_runtime,
+                runtime_config_path=runtime_config_path,
             )
         finally:
             runtime_config_path.unlink(missing_ok=True)
@@ -1017,16 +1611,19 @@ def main(argv: list[str] | None = None) -> int:
         return stop_event.wait(seconds)
 
     try:
-        for index, vehicle in enumerate(VEHICLES):
+        stagger_delay = (
+            0.0 if arguments.sim_px4 else arguments.gz_boot_delay
+        )
+        for index, vehicle in enumerate(plan.vehicles):
             if stop_event.is_set():
                 break
 
             _launch(vehicle.name)
 
-            if index == len(VEHICLES) - 1:
+            if index == len(plan.vehicles) - 1:
                 continue
 
-            if _wait(arguments.gz_boot_delay):
+            if _wait(stagger_delay):
                 break
 
             process = children[-1][1]
@@ -1053,14 +1650,15 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             _wait_for_heartbeats(
-                [vehicle.port for vehicle in VEHICLES],
+                [vehicle.port for vehicle in plan.vehicles],
                 timeout_s=arguments.heartbeat_timeout,
                 stop_event=stop_event,
                 process_check=_startup_process_problem,
+                vehicles=plan.vehicles,
             )
         except (TimeoutError, RuntimeError, OSError, ImportError) as error:
             print(
-                f"[launcher] PX4 readiness failed: {error}",
+                f"[launcher] MAVLink readiness failed: {error}",
                 file=sys.stderr,
             )
             return 1
@@ -1069,7 +1667,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         try:
-            fanout_proxy = MavlinkFanoutProxy().start()
+            fanout_proxy = MavlinkFanoutProxy(plan.routes).start()
         except OSError as error:
             print(
                 f"[launcher] could not bind MAVLink fanout proxy: "
@@ -1083,18 +1681,24 @@ def main(argv: list[str] | None = None) -> int:
             + ", ".join(
                 f"{upstream} -> "
                 + "/".join(str(port) for port in clients)
-                for upstream, clients in FANOUT_ROUTES.items()
+                for upstream, clients in plan.routes.items()
             ),
             flush=True,
         )
 
+        edge_names = [
+            name
+            for name in commands
+            if name.startswith("aegis-edge")
+        ]
         startup_order = [
             "camera-bridge",
             "radar-bridge",
             "fly-hostiles",
-            "aegis-edge",
-            "aegis-runtime",
+            *edge_names,
         ]
+        if not arguments.no_runtime:
+            startup_order.append("aegis-runtime")
 
         for name in startup_order:
             if stop_event.is_set():
@@ -1104,6 +1708,21 @@ def main(argv: list[str] | None = None) -> int:
             _launch(name)
             if name == "fly-hostiles":
                 _wait(2.0)
+
+        if arguments.no_runtime:
+            print(
+                "[launcher] --no-runtime: drive this rig from a "
+                "second terminal with:",
+                flush=True,
+            )
+            print(
+                "  "
+                f"AEGIS_CONFIG_PATH={runtime_config_path} "
+                "AEGIS_MAVLINK_UDP_LISTEN=1 "
+                "python -m uvicorn aegis.api.server:app "
+                "--host 127.0.0.1 --port 8000",
+                flush=True,
+            )
 
         while not stop_event.is_set():
             for name, process in children:

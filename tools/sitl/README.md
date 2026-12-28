@@ -1,10 +1,14 @@
 # SITL rig
 
-Aegis has two SITL paths:
+Aegis has three SITL paths:
 
 1. **Full WSL2 PX4 + Gazebo** — three PX4 vehicles, the 50 Hz companion
    daemon, sensor bridges, hostile flight, and the C2 runtime.
-2. **Zero-Gazebo local emulation** — the same MAVLink/UDP process
+2. **Lightweight local MAVLink** - `launch_multi_sitl.py --sim-px4`
+   replaces PX4/Gazebo with `sim_px4.py` endpoints while keeping the
+   MAVLink fanout, bridges, edge daemons, and C2 topology. It is the
+   recommended rehearsal path for the 5-drone Bamako swarm on a laptop.
+3. **Zero-Gazebo local emulation** — the same MAVLink/UDP process
    topology with lightweight simulated PX4 endpoints. This is the path
    exercised by CI and the end-to-end tests.
 
@@ -40,6 +44,46 @@ python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR"
 if WSLg exposes a different D3D12 device. `--headless` sets `HEADLESS=1`
 and unsets `DISPLAY`.
 
+The default configuration still launches `sentinel_1`, `interceptor_1`,
+and `hostile_1`. The launcher now derives the fleet, bridge ports, and
+hostile count from `--config`; point it at `configs/bamako-swarm.json` to
+launch the two-sentinel, three-interceptor Bamako fleet.
+
+### Lightweight 5-drone rehearsal (`--sim-px4`)
+
+```bash
+# Endpoints + bridges + aegis.edge + Aegis C2
+python tools/sitl/launch_multi_sitl.py --sim-px4 \
+    --config configs/bamako-swarm.json
+
+# Endpoints + bridges + aegis.edge only; drive C2 from a second terminal
+python tools/sitl/launch_multi_sitl.py --sim-px4 --no-runtime \
+    --config configs/bamako-swarm.json
+```
+
+`--sim-px4` starts one `sim_px4.py` endpoint per configured friendly
+vehicle and hostile. They connect to the launcher-owned fanout proxy in
+`--connect` mode, so the public `14540..` UDP ports remain owned by the
+proxy while each consumer gets its dedicated port. The Bamako plan uses:
+
+- `sentinel_1` / `sentinel_2` runtime `14640` / `14641`;
+- `interceptor_1` runtime `14642` plus the 50 Hz edge daemon on `14645`;
+- `interceptor_2` runtime `14643` only (ground-guided, `handoff_range_m: 0.0`);
+- `interceptor_3` runtime `14644` plus the 25 Hz edge daemon on `14646`.
+
+`interceptor_1` uses `nav_gain: 4.5` and `max_speed: 45`; `interceptor_3`
+uses `nav_gain: 4.2` and `max_speed: 42`. The launcher reads each value
+from the vehicle entry or its `params`. Hostile upstream ports continue
+at `14545..`, and the default is three intruders when the config allows
+at least three simultaneous engagements (`--num-hostiles` overrides it).
+
+`--sim-px4` also passes the configured WGS84 origin to the simulated
+endpoints, bridges, and edge daemons, so `GLOBAL_POSITION_INT` from the
+lightweight vehicles lands in the same ENU frame as the radar and camera
+bridges. `--no-runtime` writes the fanout runtime config and prints the
+second-terminal command, including `AEGIS_MAVLINK_UDP_LISTEN=1`, for
+`uvicorn aegis.api.server:app`.
+
 The launcher starts, in order:
 
 - `sentinel_1` first, without `PX4_GZ_STANDALONE`, so it owns the single
@@ -64,10 +108,14 @@ Useful flags:
 
 ```bash
 python tools/sitl/launch_multi_sitl.py --dry-run --headless
+python tools/sitl/launch_multi_sitl.py --dry-run --sim-px4 \
+    --config configs/bamako-swarm.json
 python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" \
     --gz-boot-delay 8 --heartbeat-timeout 60
 python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" --duration 180
 python tools/sitl/launch_multi_sitl.py --px4-dir "$PX4_DIR" --camera-only
+python tools/sitl/launch_multi_sitl.py --sim-px4 \
+    --config configs/bamako-swarm.json --num-hostiles 2
 ```
 
 `--dry-run` prints the full command plan, Gazebo joiner environment, and
@@ -120,6 +168,13 @@ or broadcast component `0`.
 | `14600` | UDP radar feed into `radar_01` |
 | `14700` / `14701` | Stereo camera feeds into `stereo_01` |
 | `8000` | Operator console API |
+
+The table shows the default `sitl-full.json` allocation. For
+`bamako-swarm.json` the friendly upstreams are `14540..14544`, runtime
+links are `14640..14644`, the two edge links are `14645`/`14646`, hostile
+upstreams start at `14545`, and hostile consumer links start at `14647`
+(three ports per hostile). The launcher computes the allocation rather
+than hard-coding it.
 
 The Aegis C2 configuration uses `udp:` client endpoints. The companion
 daemon is a second MAVLink client on the interceptor port; on Windows the
