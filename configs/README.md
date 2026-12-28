@@ -1,6 +1,6 @@
 # Configurations
 
-Seven configurations ship, and they are not interchangeable.
+Ten configurations ship, and they are not interchangeable.
 
 | File | Purpose | Passes `--preflight`? |
 |---|---|---|
@@ -10,7 +10,10 @@ Seven configurations ship, and they are not interchangeable.
 | `site.example.json` | Template for a real site | Yes |
 | `site.json` | Bamako open-range field site with local terrain and onboard detector | Yes |
 | `site-sim.json` | Bamako simulation variant using native vehicles, no PX4 required | Yes |
+| `bamako-swarm.json` | Bamako 5-drone MAVLink swarm: 2 sentinels + 3 interceptors | Yes |
+| `bamako-swarm-sim.json` | Native-vehicle simulation of the 5-drone Bamako swarm | Yes |
 | `edge-companion.json` | Example standalone companion-computer edge profile | Not applicable |
+| `edge-bullet.json` | High-speed bullet-interceptor companion profile | Not applicable |
 
 ## Why `runtime.json` fails preflight
 
@@ -79,6 +82,35 @@ AEGIS_CONFIG_PATH=configs/site-sim.json \
   python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
 ```
 
+## Bamako five-drone high/low swarm
+
+`configs/bamako-swarm.json` is the PX4/MAVLink field profile for
+`bamako-swarm`, and `configs/bamako-swarm-sim.json` is the same fleet
+with `aegis_native` vehicles for simulation. Both inherit the Bamako
+origin, terrain grid, 150 m no-fly core, 150-800 m engagement ring
+(`allow_designation: true`), 0.30 threat threshold, human-confirmed
+ROE, and `max_simultaneous_engagements: 3`.
+
+| Vehicle | Platform | Guidance |
+|---|---|---|
+| `sentinel_1` | Jetson Orin Nano Super 8G | North patrol `(0, 200, 60)`, 25 Hz EO/IR gimbal |
+| `sentinel_2` | Arduino UNO Q 4GB | South-East patrol `(180, -150, 50)`, 12 Hz UVC/CSI |
+| `interceptor_1` | Raspberry Pi 5 8GB Bullet | 45 m/s, 25 m/s climb, 100 m handoff, PN gain 4.5, 25 Hz camera |
+| `interceptor_2` | ESP32-S3 Mini Bullet | 38 m/s, 20 m/s climb, ground-guided C2 only, no onboard camera |
+| `interceptor_3` | Arduino UNO Q 4GB Bullet | 42 m/s, 22 m/s climb, 75 m handoff, PN gain 4.2, 12 Hz camera |
+
+The MAVLink fleet binds ports `14540`-`14544`. `interceptor_2` uses
+`handoff_range_m: 0.0`, so the 10 Hz C2 controller keeps it in
+`MID_COURSE` lead-intercept guidance all the way to the 12 m engagement
+envelope instead of entering `TERMINAL_HANDOFF`. The example multi-site
+registry mounts the hardware profile as `bamako-swarm`.
+
+```bash
+python -m aegis.runtime --preflight --config configs/bamako-swarm-sim.json
+AEGIS_CONFIG_PATH=configs/bamako-swarm-sim.json \
+  python -m uvicorn aegis.api.server:app --host 127.0.0.1 --port 8000
+```
+
 ## Selecting the server configuration
 
 `aegis.api.server:app` resolves its runtime configuration in this order:
@@ -121,6 +153,11 @@ companion-computer daemon. The daemon does not require a full site
 configuration: it consumes the C2's `MAV_CMD_USER_1` / `MAV_CMD_USER_2`
 terminal cues and streams OFFBOARD velocity setpoints directly to PX4.
 The example's values correspond to the CLI flags:
+
+`configs/edge-bullet.json` is the faster bullet profile: 50 Hz PN,
+`nav_gain: 4.5`, `max_speed_mps: 45.0`, `max_vertical_speed_mps: 25.0`,
+and a 0.5 s deadman timeout. It matches the primary `interceptor_1`
+bullet on the Bamako swarm.
 
 ```bash
 python -m aegis.edge \

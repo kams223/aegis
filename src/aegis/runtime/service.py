@@ -192,6 +192,7 @@ def _zone_payload(zone: Any) -> dict[str, Any]:
             if math.isinf(float(zone.max_altitude_m))
             else float(zone.max_altitude_m)
         ),
+        "allow_designation": bool(zone.allow_designation),
     }
 
 
@@ -767,7 +768,7 @@ class AegisService:
             "target_track_id": None,
             "target_range_m": None,
             "handoff_range_m": (
-                float(controller.handoff_range_m)
+                float(controller.handoff_range_for(drone_id))
                 if role == "interceptor" and controller is not None
                 else None
             ),
@@ -950,7 +951,11 @@ class AegisService:
                         runner, telemetry, target_track_id
                     ),
                     "handoff_range_m": (
-                        float(controller.handoff_range_m)
+                        float(
+                            controller.handoff_range_for(
+                                drone_id
+                            )
+                        )
                         if role == "interceptor"
                         and controller is not None
                         else None

@@ -317,7 +317,8 @@
         ]
       ],
       "min_altitude_m": 0.0,
-      "max_altitude_m": 150.0
+      "max_altitude_m": 150.0,
+      "allow_designation": true
     },
     {
       "name": "bamako_engagement_ring_150_800",
@@ -837,7 +838,8 @@
         ]
       ],
       "min_altitude_m": 0.0,
-      "max_altitude_m": 150.0
+      "max_altitude_m": 150.0,
+      "allow_designation": true
     }
   ],
   "terrain": {

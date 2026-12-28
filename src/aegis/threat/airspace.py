@@ -32,6 +32,9 @@ class AirspaceZone:
     vertices: list[tuple[float, float]]  # (x, y) ENU polygon
     min_altitude_m: float = 0.0
     max_altitude_m: float = float("inf")
+    # A zone that is only a containment boundary should not by itself
+    # turn an UNKNOWN track into a HOSTILE designation.
+    allow_designation: bool = True
 
     def contains(self, x: float, y: float, z: float) -> bool:
         if z < self.min_altitude_m or z > self.max_altitude_m:

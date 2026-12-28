@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from aegis.core.types import (
@@ -55,6 +56,8 @@ class InterceptorController:
         handoff_range_m: float = 50.0,
         authority: AuthorityRegistry | None = None,
         engagement_manager: EngagementManager | None = None,
+        handoff_ranges: Mapping[str, float] | None = None,
+        engagement_speeds: Mapping[str, float] | None = None,
     ) -> None:
         if engagement_speed_mps <= 0:
             raise ValueError("engagement_speed_mps must be positive")
@@ -62,14 +65,39 @@ class InterceptorController:
         if engagement_range_m <= 0:
             raise ValueError("engagement_range_m must be positive")
 
-        if handoff_range_m <= 0:
-            raise ValueError("handoff_range_m must be positive")
+        def validate_handoff(value: float, label: str) -> None:
+            if value < 0:
+                raise ValueError(
+                    f"{label} must be zero or more"
+                )
 
-        if handoff_range_m <= engagement_range_m:
-            raise ValueError(
-                "handoff_range_m must be greater than "
-                "engagement_range_m"
+            # Zero means the vehicle has no terminal edge loop; C2 flies
+            # it in MID_COURSE all the way to the engagement envelope.
+            if 0.0 < value <= engagement_range_m:
+                raise ValueError(
+                    f"{label} must be zero or greater than "
+                    "engagement_range_m"
+                )
+
+        validate_handoff(handoff_range_m, "handoff_range_m")
+
+        self._handoff_ranges = dict(handoff_ranges or {})
+        self._engagement_speeds = dict(
+            engagement_speeds or {}
+        )
+
+        for drone_id, value in self._handoff_ranges.items():
+            validate_handoff(
+                float(value),
+                f"handoff_ranges[{drone_id!r}]",
             )
+
+        for drone_id, value in self._engagement_speeds.items():
+            if float(value) <= 0:
+                raise ValueError(
+                    f"engagement_speeds[{drone_id!r}] "
+                    "must be positive"
+                )
 
         self._fleet = fleet
         self._engagement_speed = engagement_speed_mps
@@ -92,6 +120,22 @@ class InterceptorController:
     @property
     def handoff_range_m(self) -> float:
         return self._handoff_range
+
+    def handoff_range_for(self, drone_id: str) -> float:
+        """Return the terminal-handoff range for one interceptor."""
+
+        return float(
+            self._handoff_ranges.get(drone_id, self._handoff_range)
+        )
+
+    def engagement_speed_for(self, drone_id: str) -> float:
+        """Return the mid-course intercept speed for one interceptor."""
+
+        return float(
+            self._engagement_speeds.get(
+                drone_id, self._engagement_speed
+            )
+        )
 
     @property
     def guidance_phase(self) -> dict[str, GuidancePhase]:
@@ -245,15 +289,24 @@ class InterceptorController:
         )
         in_terminal = previous is GuidancePhase.TERMINAL_HANDOFF
         left_terminal = False
+        handoff_range = self.handoff_range_for(drone_id)
+        engagement_speed = self.engagement_speed_for(drone_id)
 
-        if in_terminal and dist > self._handoff_range * 1.25:
+        if in_terminal and (
+            handoff_range <= 0.0
+            or dist > handoff_range * 1.25
+        ):
             # hysteresis: fall back to mid-course and stop the edge loop
             await self._revoke(drone_id, drone)
             in_terminal = False
             left_terminal = True
             self._guidance_phase[drone_id] = GuidancePhase.MID_COURSE
 
-        if not in_terminal and dist <= self._handoff_range:
+        if (
+            handoff_range > 0.0
+            and not in_terminal
+            and dist <= handoff_range
+        ):
             in_terminal = True
 
         if in_terminal:
@@ -300,7 +353,7 @@ class InterceptorController:
             await drone.track_target(target_id)
             # compute lead intercept
             if dist > 0:
-                lead_time = dist / self._engagement_speed
+                lead_time = dist / engagement_speed
                 ip_x = track.x + track.vx * lead_time
                 ip_y = track.y + track.vy * lead_time
                 ip_z = track.z + track.vz * lead_time
@@ -308,7 +361,7 @@ class InterceptorController:
                     ip_x,
                     ip_y,
                     self._above_terrain(ip_x, ip_y, ip_z),
-                    speed=self._engagement_speed,
+                    speed=engagement_speed,
                 )
 
     # ------------------------------------------------------------------

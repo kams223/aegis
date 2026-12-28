@@ -181,6 +181,7 @@ class OnboardCameraPipeline:
         min_confidence: float = 0.45,
         max_age_s: float = 0.3,
         camera_rate_hz: float = 20.0,
+        mount_pitch_deg: float = 0.0,
         sigma_rad: float = 0.005,
         labels: Iterable[str] | None = None,
         roi_radius_px: float | None = None,
@@ -193,6 +194,10 @@ class OnboardCameraPipeline:
             raise ValueError("max_age_s must be positive")
         if float(camera_rate_hz) <= 0.0:
             raise ValueError("camera_rate_hz must be positive")
+        if not -180.0 <= float(mount_pitch_deg) <= 180.0:
+            raise ValueError(
+                "mount_pitch_deg must be between -180 and 180"
+            )
         if sigma_rad < 0.0:
             raise ValueError("sigma_rad must be nonnegative")
         if roi_radius_px is not None and float(roi_radius_px) <= 0.0:
@@ -205,6 +210,8 @@ class OnboardCameraPipeline:
         self.min_confidence = float(min_confidence)
         self.max_age_s = float(max_age_s)
         self.camera_rate_hz = float(camera_rate_hz)
+        # Negative mount pitch points the camera below the airframe.
+        self.mount_pitch_deg = float(mount_pitch_deg)
         self.sigma_rad = float(sigma_rad)
         self._labels = (
             frozenset(label.strip().lower() for label in labels)
@@ -610,7 +617,9 @@ class OnboardCameraPipeline:
         direction = optical_to_enu(
             ray,
             roll_deg=telemetry.roll,
-            pitch_deg=telemetry.pitch,
+            # Flight-model pitch is nose-down positive; a negative gimbal
+            # mount pitch points below the airframe.
+            pitch_deg=telemetry.pitch - self.mount_pitch_deg,
             heading_deg=telemetry.heading,
         )
 

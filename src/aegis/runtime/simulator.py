@@ -692,6 +692,13 @@ class SimulationRunner:
         if assessment.airspace_violation_score <= 0.0:
             return
 
+        if not any(
+            zone.allow_designation
+            for zone in self.components.airspace.zones
+            if zone.contains(track.x, track.y, track.z)
+        ):
+            return
+
         if (
             assessment.threat_score
             < self.roe.min_threat_for_engagement

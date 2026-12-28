@@ -156,7 +156,21 @@ class DroneConfig:
     home_position: tuple[float, float, float] = (0.0, 0.0, 0.0)
     iff_status: str = IffStatus.FRIENDLY_AEGIS.value
     iff_secret: str | None = None
+    # Optional per-vehicle guidance overrides. ``None`` means use the
+    # fleet-level ControllerConfig default.
+    speed_mps: float | None = None
+    climb_rate_mps: float | None = None
+    handoff_range_m: float | None = None
+    nav_gain: float | None = None
     params: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def max_speed_mps(self) -> float | None:
+        return self.speed_mps
+
+    @property
+    def max_climb_mps(self) -> float | None:
+        return self.climb_rate_mps
 
 
 @dataclass(frozen=True)
@@ -172,6 +186,8 @@ class OnboardCameraConfig:
     min_confidence: float = 0.45
     max_age_s: float = 0.3
     detector: str = "ultralytics"
+    rate_hz: float = 20.0
+    mount_pitch_deg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -517,20 +533,40 @@ class SystemConfig:
                 "must be positive",
             )
 
-        if self.controllers.handoff_range_m <= 0:
+        if self.controllers.handoff_range_m < 0:
             _fail(
                 "controllers.handoff_range_m",
-                "must be positive",
+                "must be zero or more",
             )
 
         if (
-            self.controllers.handoff_range_m
+            0.0 < self.controllers.handoff_range_m
             <= self.controllers.engagement_range_m
         ):
             _fail(
                 "controllers.handoff_range_m",
-                "must be greater than engagement_range_m",
+                "must be zero or greater than engagement_range_m",
             )
+
+        for drone in self.drones:
+            if drone.handoff_range_m is None:
+                continue
+
+            if drone.handoff_range_m < 0:
+                _fail(
+                    f"fleet[{drone.drone_id}].handoff_range_m",
+                    "must be zero or more",
+                )
+
+            if (
+                0.0 < drone.handoff_range_m
+                <= self.controllers.engagement_range_m
+            ):
+                _fail(
+                    f"fleet[{drone.drone_id}].handoff_range_m",
+                    "must be zero or greater than "
+                    "engagement_range_m",
+                )
 
         if not 0.0 <= self.engagement.min_threat_for_engagement <= 1.0:
             _fail(
@@ -722,6 +758,66 @@ def _parse_drone(raw: Any, path: str) -> DroneConfig:
     if not isinstance(params, dict):
         _fail(f"{path}.params", "must be an object")
 
+    def optional_number(key, aliases=()):
+        value = raw.get(key)
+
+        if value is None:
+            for alias in aliases:
+                value = raw.get(alias)
+                if value is not None:
+                    break
+
+        if value is None:
+            value = params.get(key)
+
+            if value is None:
+                for alias in aliases:
+                    value = params.get(alias)
+                    if value is not None:
+                        break
+
+        if value is None:
+            return None
+
+        return _number(value, f"{path}.{key}")
+
+    speed_mps = optional_number(
+        "speed_mps", ("max_speed_mps",)
+    )
+    climb_rate_mps = optional_number(
+        "climb_rate_mps", ("max_climb_mps",)
+    )
+    handoff_range_m = optional_number("handoff_range_m")
+    nav_gain = optional_number("nav_gain")
+
+    for field_name, value in (
+        ("speed_mps", speed_mps),
+        ("climb_rate_mps", climb_rate_mps),
+        ("nav_gain", nav_gain),
+    ):
+        if value is not None and value <= 0.0:
+            _fail(
+                f"{path}.{field_name}",
+                "must be positive",
+            )
+
+    if handoff_range_m is not None and handoff_range_m < 0.0:
+        _fail(
+            f"{path}.handoff_range_m",
+            "must be zero or more",
+        )
+
+    normalized_params = dict(params)
+
+    for field_name, value in (
+        ("speed_mps", speed_mps),
+        ("climb_rate_mps", climb_rate_mps),
+        ("handoff_range_m", handoff_range_m),
+        ("nav_gain", nav_gain),
+    ):
+        if value is not None:
+            normalized_params.setdefault(field_name, value)
+
     return DroneConfig(
         drone_id=_text(raw.get("drone_id"), f"{path}.drone_id"),
         asset_id=_text(raw.get("asset_id"), f"{path}.asset_id"),
@@ -735,7 +831,11 @@ def _parse_drone(raw: Any, path: str) -> DroneConfig:
         ),
         iff_status=iff_status,
         iff_secret=iff.get("secret"),
-        params=params,
+        speed_mps=speed_mps,
+        climb_rate_mps=climb_rate_mps,
+        handoff_range_m=handoff_range_m,
+        nav_gain=nav_gain,
+        params=normalized_params,
     )
 
 
@@ -822,6 +922,31 @@ def _parse_onboard_cameras(
         if max_age_s <= 0.0:
             _fail(f"{path}.max_age_s", "must be positive")
 
+        camera_rate_hz = _number(
+            entry.get(
+                "rate_hz",
+                entry.get("camera_rate_hz", 20.0),
+            ),
+            f"{path}.rate_hz",
+        )
+
+        if camera_rate_hz <= 0.0:
+            _fail(f"{path}.rate_hz", "must be positive")
+
+        mount_pitch_deg = _number(
+            entry.get(
+                "mount_pitch_deg",
+                entry.get("mount_pitch", 0.0),
+            ),
+            f"{path}.mount_pitch_deg",
+        )
+
+        if not -180.0 <= mount_pitch_deg <= 180.0:
+            _fail(
+                f"{path}.mount_pitch_deg",
+                "must be between -180 and 180 degrees",
+            )
+
         cameras[drone_id] = OnboardCameraConfig(
             drone_id=drone_id,
             source=str(source),
@@ -836,6 +961,8 @@ def _parse_onboard_cameras(
                 entry.get("detector", "ultralytics"),
                 f"{path}.detector",
             ),
+            rate_hz=camera_rate_hz,
+            mount_pitch_deg=mount_pitch_deg,
         )
 
     return cameras
@@ -893,6 +1020,10 @@ def _parse_zone(
         max_altitude_m=_number(
             raw.get("max_altitude_m", float("inf")),
             f"{path}.max_altitude_m",
+        ),
+        allow_designation=_boolean(
+            raw.get("allow_designation", True),
+            f"{path}.allow_designation",
         ),
     )
 

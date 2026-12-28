@@ -478,9 +478,27 @@ def build_drone(
         max_accel_mps2=float(
             spec.params.get("max_accel_mps2", 15.0)
         ),
+        max_speed_mps=float(
+            spec.speed_mps
+            if spec.speed_mps is not None
+            else spec.params.get(
+                "max_speed_mps",
+                spec.params.get("speed_mps", 25.0),
+            )
+        ),
+        nav_gain=float(
+            spec.nav_gain
+            if spec.nav_gain is not None
+            else spec.params.get("nav_gain", 4.0)
+        ),
         max_climb_mps=float(
             # Native simulation default; site configs may override it.
-            spec.params.get("max_climb_mps", 12.0)
+            spec.climb_rate_mps
+            if spec.climb_rate_mps is not None
+            else spec.params.get(
+                "max_climb_mps",
+                spec.params.get("climb_rate_mps", 12.0),
+            )
         ),
         max_descent_mps=float(
             spec.params.get("max_descent_mps", 6.0)
@@ -594,6 +612,8 @@ def _build_onboard_cameras(
             sensor_id=f"{drone_id}_gimbal",
             min_confidence=camera.min_confidence,
             max_age_s=camera.max_age_s,
+            camera_rate_hz=camera.rate_hz,
+            mount_pitch_deg=camera.mount_pitch_deg,
         )
 
     return pipelines
@@ -692,6 +712,18 @@ def build_system(config: SystemConfig) -> SystemComponents:
             config.controllers.engagement_range_m
         ),
         handoff_range_m=config.controllers.handoff_range_m,
+        handoff_ranges={
+            drone.drone_id: drone.handoff_range_m
+            for drone in config.drones
+            if drone.role == "interceptor"
+            and drone.handoff_range_m is not None
+        },
+        engagement_speeds={
+            drone.drone_id: drone.speed_mps
+            for drone in config.drones
+            if drone.role == "interceptor"
+            and drone.speed_mps is not None
+        },
         authority=authority,
         engagement_manager=engagements,
     )
