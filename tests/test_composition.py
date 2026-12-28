@@ -8,6 +8,7 @@ import pytest
 
 from aegis.core.types import DroneRole, IffStatus
 from aegis.fleet.adapters.mavlink import MAVLinkDrone
+from aegis.fleet.fleet_manager import TaskType
 from aegis.perception.detector import StubDetector
 from aegis.runtime.composition import build_system
 from aegis.runtime.config import (
@@ -15,7 +16,7 @@ from aegis.runtime.config import (
     SystemConfig,
 )
 from aegis.runtime.preflight import run_preflight
-from aegis.runtime.scenario import Scenario
+from aegis.runtime.scenario import Scenario, SimTarget
 from aegis.runtime.simulator import SimulationRunner
 from aegis.runtime.sites import SiteRegistry
 from aegis.sensors.ground.acoustic import SimulatedAcousticArray
@@ -45,6 +46,26 @@ def _build(mutator=None):
         mutator(document)
 
     return build_system(SystemConfig.from_dict(document))
+
+
+def _bamako_ring_scenario() -> Scenario:
+    """An UNKNOWN contact already inside the 800 m engagement ring."""
+
+    return Scenario(
+        name="bamako-zone-designation",
+        description=(
+            "One uncooperative contact entering the engagement ring"
+        ),
+        duration_s=3.0,
+        targets=[
+            SimTarget(
+                name="contact-1",
+                label="drone",
+                position=(700.0, 300.0, 85.0),
+                velocity=(-10.0, -4.0, 0.0),
+            )
+        ],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +246,9 @@ def test_bamako_site_configuration_is_preflight_ready():
     assert config.engagement.allow_kinetic_autonomous is False
     assert config.engagement.auto_escalate_on_timeout is False
     assert config.engagement.engagement_zones_only is True
+    assert config.engagement.min_threat_for_engagement == pytest.approx(
+        0.30
+    )
 
 
 def test_bamako_sim_site_uses_native_vehicles():
@@ -258,6 +282,63 @@ def test_bamako_sim_site_uses_native_vehicles():
         150.0,
         55.0,
     ]
+    assert config.engagement.min_threat_for_engagement == pytest.approx(
+        0.30
+    )
+
+
+async def test_bamako_sim_zone_designation_queues_supervised_engagement():
+    config = SystemConfig.from_file(SITE_SIM)
+
+    runner = SimulationRunner(
+        _bamako_ring_scenario(),
+        mode="supervised",
+        operator="none",
+        designate="zone",
+        config=config,
+    )
+
+    report = await runner.run(2.0)
+
+    assert report.iff_counts.get("hostile", 0) >= 1
+    assert report.engagement_states.get("awaiting_human", 0) >= 1
+
+    records = runner.components.engagements.all_records()
+
+    assert records
+    assert records[0].engagement_id == "ENG-0001"
+    assert records[0].state.value == "awaiting_human"
+    assert any(
+        pending.engagement_id == "ENG-0001"
+        for pending in runner.operator_console.get_pending()
+    )
+    assert any(
+        track.iff_status is IffStatus.HOSTILE
+        for track in runner.components.track_manager.tracks.values()
+    )
+    assert config.engagement.require_human_confirmation is True
+
+
+async def test_bamako_sim_sentinel_investigates_above_threshold():
+    config = SystemConfig.from_file(SITE_SIM)
+
+    runner = SimulationRunner(
+        _bamako_ring_scenario(),
+        mode="supervised",
+        operator="none",
+        designate="none",
+        config=config,
+    )
+
+    report = await runner.run(2.0)
+
+    task = runner.components.fleet.get_task("sentinel_1")
+
+    assert task is not None
+    assert task.task_type is TaskType.INVESTIGATE
+    assert task.target_id is not None
+    assert report.iff_counts.get("unknown", 0) == 1
+    assert report.engagement_states == {}
 
 
 def test_bamako_site_terrain_sets_the_altitude_floor():
