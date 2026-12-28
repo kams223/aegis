@@ -95,11 +95,14 @@ ROE, and `max_simultaneous_engagements: 3`.
 |---|---|---|
 | `sentinel_1` | Jetson Orin Nano Super 8G | North patrol `(0, 200, 60)`, 25 Hz EO/IR gimbal |
 | `sentinel_2` | Arduino UNO Q 4GB | South-East patrol `(180, -150, 50)`, 12 Hz UVC/CSI |
-| `interceptor_1` | Raspberry Pi 5 8GB Bullet | 45 m/s, 25 m/s climb, 100 m handoff, PN gain 4.5, 25 Hz camera |
+| `interceptor_1` | Raspberry Pi 5 8GB Bullet | 45 m/s, 25 m/s climb, 100 m handoff, PN gain 4.5, 25 Hz camera, 50 Hz edge |
 | `interceptor_2` | ESP32-S3 Mini Bullet | 38 m/s, 20 m/s climb, ground-guided C2 only, no onboard camera |
-| `interceptor_3` | Arduino UNO Q 4GB Bullet | 42 m/s, 22 m/s climb, 75 m handoff, PN gain 4.2, 12 Hz camera |
+| `interceptor_3` | Arduino UNO Q 4GB Bullet | 42 m/s, 22 m/s climb, 75 m handoff, PN gain 4.2, 12 Hz camera, 25 Hz edge |
 
-The MAVLink fleet binds ports `14540`-`14544`. `interceptor_2` uses
+The MAVLink fleet binds ports `14540`-`14544`. The hardware profile uses
+the UDP ground radar feed on `14600` and stereo camera feeds on
+`14700`/`14701` for SITL bridge rehearsals; the simulated profile keeps
+the in-process simulated sensors. `interceptor_2` uses
 `handoff_range_m: 0.0`, so the 10 Hz C2 controller keeps it in
 `MID_COURSE` lead-intercept guidance all the way to the 12 m engagement
 envelope instead of entering `TERMINAL_HANDOFF`. The example multi-site
