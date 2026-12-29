@@ -1225,7 +1225,7 @@ def _build_commands(
             "--operator",
             "approve",
             "--designate",
-            "none",
+            str(getattr(arguments, "designate", "zone")),
             "--duration",
             str(arguments.duration),
         ]
@@ -1437,6 +1437,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "launch fleets, bridges, and edge daemons only; omit "
             "aegis.runtime so an external console session can drive it"
+        ),
+    )
+    parser.add_argument(
+        "--designate",
+        choices=("none", "zone"),
+        default="zone",
+        help=(
+            "aegis.runtime hostile-designation policy; zone declares "
+            "uncooperative contacts inside designated airspace hostile "
+            "(default: %(default)s)"
         ),
     )
     parser.add_argument(

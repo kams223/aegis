@@ -58,12 +58,18 @@ class InterceptorController:
         engagement_manager: EngagementManager | None = None,
         handoff_ranges: Mapping[str, float] | None = None,
         engagement_speeds: Mapping[str, float] | None = None,
+        coast_grace_cycles: int = 3,
     ) -> None:
         if engagement_speed_mps <= 0:
             raise ValueError("engagement_speed_mps must be positive")
 
         if engagement_range_m <= 0:
             raise ValueError("engagement_range_m must be positive")
+
+        if coast_grace_cycles < 0:
+            raise ValueError(
+                "coast_grace_cycles must be zero or more"
+            )
 
         def validate_handoff(value: float, label: str) -> None:
             if value < 0:
@@ -105,7 +111,9 @@ class InterceptorController:
         self._handoff_range = handoff_range_m
         self._authority = authority
         self._engagement_manager = engagement_manager
+        self._coast_grace_cycles = int(coast_grace_cycles)
         self._guidance_phase: dict[str, GuidancePhase] = {}
+        self._consecutive_coast_cycles: dict[str, int] = {}
 
     @property
     def engagement_range_m(self) -> float:
@@ -116,6 +124,10 @@ class InterceptorController:
     @property
     def engagement_speed_mps(self) -> float:
         return self._engagement_speed
+
+    @property
+    def coast_grace_cycles(self) -> int:
+        return self._coast_grace_cycles
 
     @property
     def handoff_range_m(self) -> float:
@@ -167,6 +179,7 @@ class InterceptorController:
                 drone_id,
             )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            self._reset_coast_grace(drone_id)
             await self._revoke(drone_id, drone)
             return
 
@@ -179,6 +192,7 @@ class InterceptorController:
             ):
                 await self._revoke(drone_id, drone)
             self._guidance_phase[drone_id] = GuidancePhase.MID_COURSE
+            self._reset_coast_grace(drone_id)
             await self._standby(drone)
             return
 
@@ -190,6 +204,7 @@ class InterceptorController:
                 drone_id,
             )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            self._reset_coast_grace(drone_id)
             await self._revoke(drone_id, drone)
             self._fleet.clear_task(drone_id)
             return
@@ -203,16 +218,17 @@ class InterceptorController:
                 target_id,
             )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            self._reset_coast_grace(drone_id)
             await self._revoke(drone_id, drone)
             self._fleet.clear_task(drone_id)
             return
 
-        if track.status in (
-            TrackStatus.COASTING,
-            TrackStatus.DELETED,
-        ):
-            # a coasting or lost track is not a thing to hand off to an
-            # onboard terminal loop
+        previous = self._guidance_phase.get(
+            drone_id, GuidancePhase.MID_COURSE
+        )
+        in_terminal = previous is GuidancePhase.TERMINAL_HANDOFF
+
+        if track.status is TrackStatus.DELETED:
             logger.warning(
                 "%s: terminal guidance aborted (target %s is %s)",
                 drone_id,
@@ -220,8 +236,61 @@ class InterceptorController:
                 track.status.value,
             )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            self._reset_coast_grace(drone_id)
             await self._revoke(drone_id, drone)
             return
+
+        if track.status is TrackStatus.COASTING:
+            if not in_terminal:
+                logger.warning(
+                    "%s: terminal guidance aborted "
+                    "(target %s is %s)",
+                    drone_id,
+                    target_id,
+                    track.status.value,
+                )
+                self._guidance_phase[drone_id] = (
+                    GuidancePhase.ABORTED
+                )
+                self._reset_coast_grace(drone_id)
+                await self._revoke(drone_id, drone)
+                return
+
+            consecutive = (
+                self._consecutive_coast_cycles.get(drone_id, 0)
+                + 1
+            )
+            self._consecutive_coast_cycles[drone_id] = consecutive
+
+            if consecutive <= self._coast_grace_cycles:
+                # The edge loop owns the last few metres and can coast
+                # on its own LOS rate estimate. Keep the terminal phase
+                # (and its cue) alive for up to 300 ms at 10 Hz, well
+                # inside the 500 ms edge deadman watchdog.
+                self._guidance_phase[drone_id] = (
+                    GuidancePhase.TERMINAL_HANDOFF
+                )
+                logger.debug(
+                    "%s: terminal handoff holding through coasting "
+                    "(%d/%d)",
+                    drone_id,
+                    consecutive,
+                    self._coast_grace_cycles,
+                )
+                return
+
+            logger.warning(
+                "%s: terminal guidance aborted (target %s is %s)",
+                drone_id,
+                target_id,
+                track.status.value,
+            )
+            self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            self._reset_coast_grace(drone_id)
+            await self._revoke(drone_id, drone)
+            return
+
+        self._reset_coast_grace(drone_id)
 
         # engagement approval gate: a task alone is not authority to
         # engage. QUEUED/AWAITING_HUMAN hold; ABORTED/FAILED/SUCCESS stop.
@@ -239,6 +308,7 @@ class InterceptorController:
                     record.state.value if record else "missing",
                 )
                 self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+                self._reset_coast_grace(drone_id)
                 await self._revoke(drone_id, drone)
                 await self._hold(drone)
                 return
@@ -255,6 +325,7 @@ class InterceptorController:
                     record.state.value,
                 )
                 self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+                self._reset_coast_grace(drone_id)
                 await self._revoke(drone_id, drone)
                 self._fleet.clear_task(drone_id)
                 return
@@ -268,6 +339,7 @@ class InterceptorController:
                 error,
             )
             self._guidance_phase[drone_id] = GuidancePhase.ABORTED
+            self._reset_coast_grace(drone_id)
             await self._revoke(drone_id, drone)
             return
 
@@ -284,10 +356,6 @@ class InterceptorController:
         dz = track.z - telemetry.z
         dist = math.sqrt(dx**2 + dy**2 + dz**2)
 
-        previous = self._guidance_phase.get(
-            drone_id, GuidancePhase.MID_COURSE
-        )
-        in_terminal = previous is GuidancePhase.TERMINAL_HANDOFF
         left_terminal = False
         handoff_range = self.handoff_range_for(drone_id)
         engagement_speed = self.engagement_speed_for(drone_id)
@@ -301,6 +369,7 @@ class InterceptorController:
             in_terminal = False
             left_terminal = True
             self._guidance_phase[drone_id] = GuidancePhase.MID_COURSE
+            self._reset_coast_grace(drone_id)
 
         if (
             handoff_range > 0.0
@@ -320,6 +389,7 @@ class InterceptorController:
                 await self._engage(drone, target_id, cm)
                 track.engagement_state = EngagementState.SUCCESS
                 await self._revoke(drone_id, drone)
+                self._reset_coast_grace(drone_id)
                 self._fleet.clear_task(drone_id)
                 return
 
@@ -336,11 +406,13 @@ class InterceptorController:
                 self._guidance_phase[drone_id] = (
                     GuidancePhase.ABORTED
                 )
+                self._reset_coast_grace(drone_id)
                 await self._revoke(drone_id, drone)
 
             return
 
         self._guidance_phase[drone_id] = GuidancePhase.MID_COURSE
+        self._reset_coast_grace(drone_id)
 
         if dist < self._engagement_range and not left_terminal:
             # engage!
@@ -367,6 +439,9 @@ class InterceptorController:
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
+
+    def _reset_coast_grace(self, drone_id: str) -> None:
+        self._consecutive_coast_cycles.pop(drone_id, None)
 
     async def _engage(
         self,
