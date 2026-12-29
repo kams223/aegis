@@ -1,0 +1,59 @@
+[Unit]
+Description=Aegis terminal guidance companion - interceptor_3 (Arduino UNO Q)
+Documentation=file:/opt/aegis/app/docs/HARDWARE_BRINGUP.md
+After=local-fs.target dev-ttyHS1.device
+Requires=dev-ttyHS1.device
+# The stock Arduino Bridge/router permanently owns /dev/ttyHS1.  These
+# services must be stopped and disabled before the custom PX4 bridge can
+# use the same Linux UART.
+Conflicts=arduino-router.service arduino-router-serial.service arduino-router-serial.path arduino-app-cli.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=aegis
+Group=aegis
+SupplementaryGroups=dialout video
+WorkingDirectory=/opt/aegis/app
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aegis/edge-unoq.env
+# AEGIS_ALLOW_UNSAFE_FLIGHT is bench-only and must never reach a flight unit.
+UnsetEnvironment=AEGIS_ALLOW_UNSAFE_FLIGHT
+ExecStartPre=/bin/sh -c 'test -z "$${AEGIS_ALLOW_UNSAFE_FLIGHT:-}" || { echo "AEGIS_ALLOW_UNSAFE_FLIGHT is bench-only; refusing to start" >&2; exit 1; }'
+ExecStartPre=/usr/bin/test -r /dev/ttyHS1
+ExecStartPre=/usr/bin/test -r /dev/video0
+ExecStart=/opt/aegis/venv/bin/python -m aegis.edge \
+    --mavlink /dev/ttyHS1:921600 \
+    --target-system 5 \
+    --target-component 1 \
+    --camera /dev/video0 \
+    --model /opt/aegis/models/yolo11n_uav.onnx \
+    --intrinsics 600,600,320,240 \
+    --rate-hz 25 \
+    --nav-gain 4.2 \
+    --max-speed 42.0 \
+    --max-vertical-speed 22.0 \
+    --max-visual-dropout-ms 250 \
+    --max-telemetry-age-ms 250 \
+    --max-heartbeat-age-ms 250 \
+    --log-level INFO
+Restart=always
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=aegis-edge-unoq
+
+[Install]
+WantedBy=multi-user.target

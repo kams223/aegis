@@ -11,6 +11,8 @@ The intended end-to-end loop is fully autonomous: **sense → fuse → localize 
 
 > **Legacy documentation:** the offline perception and tracking pipeline is documented in [docs/OFFLINE_PIPELINE.md](docs/OFFLINE_PIPELINE.md).
 
+> **Field hardware reference:** the five-drone Bamako assembly, BEC power budgets, PX4 parameters, bench safety, and systemd units are documented in [docs/HARDWARE_BRINGUP.md](docs/HARDWARE_BRINGUP.md). This is an assembly/field-safety reference; it does not change the software-only effector boundary.
+
 ---
 
 ## Contents
