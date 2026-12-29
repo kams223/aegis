@@ -1,0 +1,55 @@
+[Unit]
+Description=Aegis terminal guidance companion - interceptor_1 (Raspberry Pi 5)
+Documentation=file:/opt/aegis/app/docs/HARDWARE_BRINGUP.md
+After=local-fs.target dev-ttyAMA0.device
+Requires=dev-ttyAMA0.device
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=aegis
+Group=aegis
+SupplementaryGroups=dialout video
+WorkingDirectory=/opt/aegis/app
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/aegis/edge-pi5.env
+# AEGIS_ALLOW_UNSAFE_FLIGHT is bench-only and must never reach a flight unit.
+UnsetEnvironment=AEGIS_ALLOW_UNSAFE_FLIGHT
+ExecStartPre=/bin/sh -c 'test -z "$${AEGIS_ALLOW_UNSAFE_FLIGHT:-}" || { echo "AEGIS_ALLOW_UNSAFE_FLIGHT is bench-only; refusing to start" >&2; exit 1; }'
+ExecStartPre=/usr/bin/test -r /dev/ttyAMA0
+ExecStartPre=/usr/bin/test -r /dev/video0
+ExecStart=/opt/aegis/venv/bin/python -m aegis.edge \
+    --mavlink /dev/ttyAMA0:921600 \
+    --target-system 3 \
+    --target-component 1 \
+    --camera /dev/video0 \
+    --model /opt/aegis/models/yolo11n_uav_ncnn_model \
+    --intrinsics 600,600,320,240 \
+    --rate-hz 50 \
+    --nav-gain 4.5 \
+    --max-speed 45.0 \
+    --max-vertical-speed 25.0 \
+    --max-visual-dropout-ms 250 \
+    --max-telemetry-age-ms 250 \
+    --max-heartbeat-age-ms 250 \
+    --log-level INFO
+Restart=always
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=aegis-edge-pi5
+
+[Install]
+WantedBy=multi-user.target
