@@ -82,7 +82,10 @@ endpoints, bridges, and edge daemons, so `GLOBAL_POSITION_INT` from the
 lightweight vehicles lands in the same ENU frame as the radar and camera
 bridges. `--no-runtime` writes the fanout runtime config and prints the
 second-terminal command, including `AEGIS_MAVLINK_UDP_LISTEN=1`, for
-`uvicorn aegis.api.server:app`.
+`uvicorn aegis.api.server:app`. The embedded runtime defaults to
+`--operator approve --designate zone`, so zone-enabled configs exercise
+the full engagement chain; pass `--designate none` for investigation-only
+rehearsals.
 
 The launcher starts, in order:
 

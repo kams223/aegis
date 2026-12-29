@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import math
 import time
 from pathlib import Path
@@ -399,6 +400,164 @@ async def test_interceptor_holds_until_engagement_is_approved():
     assert controller.guidance_phase[
         "interceptor_01"
     ] is GuidancePhase.ABORTED
+
+
+async def _terminal_handoff_context():
+    fleet = FleetManager()
+    drone = _native_interceptor()
+    fleet.register(drone)
+
+    authority = AuthorityRegistry()
+    authority.register("interceptor_01")
+    authority.grant("interceptor_01", reason="test")
+
+    manager = EngagementManager(fleet)
+    track = _track(x=30.0)
+    record = manager.queue(
+        track, "interceptor_01", CountermeasureType.RF_JAM
+    )
+    manager.approve(record.engagement_id, operator="alice")
+    track.engagement_state = EngagementState.APPROVED
+    fleet.assign_task(
+        "interceptor_01",
+        TaskType.ENGAGE,
+        target_id=track.track_id,
+        countermeasure=CountermeasureType.RF_JAM,
+    )
+    controller = InterceptorController(
+        fleet,
+        handoff_range_m=40.0,
+        authority=authority,
+        engagement_manager=manager,
+    )
+    await controller.execute_task(
+        "interceptor_01", {track.track_id: track}
+    )
+    assert controller.guidance_phase[
+        "interceptor_01"
+    ] is GuidancePhase.TERMINAL_HANDOFF
+    assert drone.terminal_cue is not None
+    return drone, track, controller
+
+
+async def test_terminal_handoff_coasts_within_grace_and_resumes(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="aegis.fleet.interceptor_controller",
+    )
+    drone, track, controller = await _terminal_handoff_context()
+
+    assert controller.coast_grace_cycles == 3
+
+    initial_cue = drone.terminal_cue
+    assert initial_cue is not None
+    assert initial_cue.target_enu_pos == pytest.approx(
+        (30.0, 0.0, 50.0)
+    )
+
+    for cycles, track_x in ((1, 28.0), (2, 26.0)):
+        track.status = TrackStatus.COASTING
+        track.x = track_x
+
+        await controller.execute_task(
+            "interceptor_01", {track.track_id: track}
+        )
+
+        assert controller.guidance_phase[
+            "interceptor_01"
+        ] is GuidancePhase.TERMINAL_HANDOFF
+        assert drone.terminal_cue is initial_cue
+        assert controller._consecutive_coast_cycles[
+            "interceptor_01"
+        ] == cycles
+
+    assert "terminal guidance aborted" not in caplog.text
+
+    track.status = TrackStatus.CONFIRMED
+    track.x = 24.0
+
+    await controller.execute_task(
+        "interceptor_01", {track.track_id: track}
+    )
+
+    assert controller.guidance_phase[
+        "interceptor_01"
+    ] is GuidancePhase.TERMINAL_HANDOFF
+    assert drone.terminal_cue is not None
+    assert drone.terminal_cue is not initial_cue
+    assert drone.terminal_cue.target_enu_pos == pytest.approx(
+        (24.0, 0.0, 50.0)
+    )
+    assert (
+        controller._consecutive_coast_cycles.get(
+            "interceptor_01", 0
+        )
+        == 0
+    )
+    assert "terminal guidance aborted" not in caplog.text
+
+
+async def test_terminal_handoff_aborts_after_coast_grace_expires(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="aegis.fleet.interceptor_controller",
+    )
+    drone, track, controller = await _terminal_handoff_context()
+
+    for cycles in range(1, 4):
+        track.status = TrackStatus.COASTING
+        await controller.execute_task(
+            "interceptor_01", {track.track_id: track}
+        )
+
+        assert controller.guidance_phase[
+            "interceptor_01"
+        ] is GuidancePhase.TERMINAL_HANDOFF
+        assert drone.terminal_cue is not None
+        assert controller._consecutive_coast_cycles[
+            "interceptor_01"
+        ] == cycles
+
+    track.status = TrackStatus.COASTING
+    await controller.execute_task(
+        "interceptor_01", {track.track_id: track}
+    )
+
+    assert controller.guidance_phase[
+        "interceptor_01"
+    ] is GuidancePhase.ABORTED
+    assert drone.terminal_cue is None
+    assert "interceptor_01" not in (
+        controller._consecutive_coast_cycles
+    )
+    assert "terminal guidance aborted" in caplog.text
+    assert "coasting" in caplog.text
+
+
+async def test_terminal_handoff_aborts_immediately_on_deleted(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="aegis.fleet.interceptor_controller",
+    )
+    drone, track, controller = await _terminal_handoff_context()
+
+    track.status = TrackStatus.DELETED
+    await controller.execute_task(
+        "interceptor_01", {track.track_id: track}
+    )
+
+    assert controller.guidance_phase[
+        "interceptor_01"
+    ] is GuidancePhase.ABORTED
+    assert drone.terminal_cue is None
+    assert "terminal guidance aborted" in caplog.text
+    assert "deleted" in caplog.text
 
 
 # ---------------------------------------------------------------------------

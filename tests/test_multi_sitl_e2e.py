@@ -330,6 +330,7 @@ def test_launcher_barrier_defaults():
     assert arguments.gz_boot_delay == pytest.approx(5.0)
     assert arguments.heartbeat_timeout == pytest.approx(45.0)
     assert arguments.duration == pytest.approx(120.0)
+    assert arguments.designate == "zone"
 
 
 def test_joiners_are_explicit_gazebo_standalone_instances(tmp_path):
@@ -451,6 +452,10 @@ def test_consumer_commands_use_dedicated_fanout_ports(tmp_path):
     assert str(runtime_config) in commands["aegis-runtime"]
     assert "--duration" in commands["aegis-runtime"]
     assert "120.0" in commands["aegis-runtime"]
+    runtime_command = commands["aegis-runtime"]
+    assert runtime_command[
+        runtime_command.index("--designate") + 1
+    ] == "zone"
     for role in (
         "camera-bridge",
         "radar-bridge",
